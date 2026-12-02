@@ -1,0 +1,12 @@
+{
+  "name": "codex-executor",
+  "displayName": "Codex Planner & Executor",
+  "version": "1.0.0",
+  "description": "我负责规划与验收、Codex 负责执行：由 Antigravity 拆解架构与验收代码，自动调度本地 OpenAI Codex CLI 编码、跑测与多分支并行开发。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "帮我规划一个新功能方案，我确认后交给 Codex 实现并验收",
+    "分析当前仓库需求，拆成独立子任务让 Codex 用 Git worktree 并行开发",
+    "查看最近一次 Codex 执行任务的状态和代码改动"
+  ]
+}

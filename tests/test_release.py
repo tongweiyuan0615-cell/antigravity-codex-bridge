@@ -1,0 +1,345 @@
+from datetime import datetime
+import http.client
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import threading
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import urlopen
+
+from monitor.src.run_reader import stale_pid
+from monitor.src.web_monitor import MonitorServer
+
+ROOT = Path(__file__).resolve().parents[1]
+PYTHON = sys.executable
+TOOLS = {"codex_execute", "codex_resume", "codex_parallel", "codex_task_status"}
+
+
+def run(*args, **kwargs):
+    return subprocess.run(
+        [PYTHON, *map(str, args)], cwd=ROOT, capture_output=True,
+        encoding="utf-8", timeout=35, check=True,
+        env={**os.environ, "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}, **kwargs,
+    )
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory(prefix="bridge test ")
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name).resolve()
+
+    def test_repository_privacy(self):
+        ignored = {".git", "__pycache__"}
+        private_user = bytes.fromhex("797477")
+        private_path = b"/" + b"home/" + private_user
+        user_pattern = re.compile(rb"(?<![\w-])" + private_user + rb"(?![\w-])", re.I)
+        secret_pattern = re.compile(rb"(?:sk-(?:proj-)?[A-Za-z0-9_-]{24,}|gh[pousr]_[A-Za-z0-9]{30,}|BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY)")
+        for folder, dirs, files in os.walk(ROOT):
+            dirs[:] = [name for name in dirs if name not in ignored]
+            with self.subTest(folder=Path(folder).relative_to(ROOT)):
+                self.assertTrue({"runs", "worktrees", ".codex", "plugin_data", "qq-group-broadcaster"}.isdisjoint(dirs))
+            for name in files:
+                path = Path(folder) / name
+                with self.subTest(file=path.relative_to(ROOT)):
+                    self.assertNotIn(name, {"auth.json", "mcp_config.json", "events.jsonl", "stderr.log"})
+                    self.assertFalse(path.is_symlink())
+                    raw = path.read_bytes()
+                    self.assertNotIn(private_path, raw)
+                    self.assertIsNone(user_pattern.search(raw))
+                    self.assertIsNone(secret_pattern.search(raw))
+
+    def test_install_update_uninstall(self):
+        plugin = self.home / ".gemini/config/plugins/codex-executor"
+        plugin.mkdir(parents=True)
+        old = plugin / "local-settings.txt"
+        old.write_text("existing installation", encoding="utf-8")
+        install = (ROOT / "install.py", "--target-home", self.home)
+        for _ in range(2):
+            installed = run(*install, "--with-desktop-shortcut")
+            self.assertIn("MCP 握手与工具列表自检通过", installed.stdout)
+        data = self.home / ".gemini/antigravity/plugin_data/codex-executor"
+        config = json.loads((plugin / "mcp_config.json").read_text(encoding="utf-8"))["mcpServers"]["codex-executor"]
+        self.assertEqual(config["command"], PYTHON)
+        self.assertEqual(config["args"], [str(plugin / "bin/codex_mcp_server.py")])
+        self.assertEqual(config["env"]["ANTIGRAVITY_CODEX_DATA_DIR"], str(data))
+        self.assertTrue((plugin / "monitor/src/dashboard.html").is_file())
+        cmd = self.home / ".local/bin" / ("codex-dispatch.cmd" if os.name == "nt" else "codex-dispatch")
+        self.assertTrue(cmd.is_file())
+        dispatch = subprocess.run([str(cmd), "--help"], capture_output=True, timeout=15, check=True)
+        self.assertIn(b"codex-dispatch", dispatch.stdout)
+        desktop, = (self.home / "Desktop").iterdir()
+        self.assertTrue(desktop.is_file())
+        preserved = data / "test-marker"
+        preserved.write_text("preserve", encoding="utf-8")
+        run(*install, "--uninstall")
+        run(*install, "--uninstall")
+        self.assertFalse(cmd.exists())
+        self.assertFalse(desktop.exists())
+        self.assertTrue(preserved.is_file())
+        self.assertEqual(old.read_text(encoding="utf-8"), "existing installation")
+        self.assertFalse((plugin / "mcp_config.json").exists())
+        old.unlink()
+        plugin.rmdir()
+        run(*install)
+        run(*install, "--uninstall")
+        self.assertFalse(plugin.exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux .desktop 快捷方式")
+    def test_install_localized_desktop_shortcut(self):
+        localized = self.home / "桌面"
+        localized.mkdir()
+        install = (ROOT / "install.py", "--target-home", self.home)
+        icon = localized / "Codex实时监工.desktop"
+        application = self.home / ".local/share/applications/codex-live-monitor.desktop"
+        monitor = self.home / ".gemini/config/plugins/codex-executor/monitor"
+        gi = self.home / "gi"
+        gi.mkdir()
+        (gi / "repository.py").write_text("Gtk = object()\n", encoding="utf-8")
+        with patch.dict(os.environ, {"PYTHONPATH": str(self.home)}):
+            (gi / "__init__.py").write_text(
+                "def require_version(name, version):\n    raise ValueError(name)\n", encoding="utf-8",
+            )
+            run(*install, "--with-desktop-shortcut")
+            fallback = icon.read_text(encoding="utf-8").splitlines()
+            self.assertIn(f'"{monitor / "src/web_monitor.py"}"', next(
+                line for line in fallback if line.startswith("Exec=")
+            ))
+            self.assertIn("Terminal=true", fallback)
+
+            (gi / "__init__.py").write_text(
+                "def require_version(name, version):\n    assert (name, version) == ('Gtk', '4.0')\n",
+                encoding="utf-8",
+            )
+            run(*install, "--with-desktop-shortcut")
+        native = icon.read_text(encoding="utf-8").splitlines()
+        self.assertIn(f'Exec="{monitor / "run.sh"}"', native)
+        self.assertIn(f"Icon={monitor / 'assets/icon.svg'}", native)
+        self.assertIn("Terminal=false", native)
+        self.assertIn(f'Exec="{monitor / "run.sh"}"', application.read_text(encoding="utf-8"))
+        self.assertTrue(os.access(monitor / "run.sh", os.X_OK))
+        self.assertTrue((monitor / "assets/icon.svg").is_file())
+        self.assertFalse((self.home / "Desktop").exists())
+        run(*install, "--uninstall")
+        self.assertFalse(icon.exists())
+        self.assertFalse(application.exists())
+
+    def test_mcp_protocol(self):
+        messages = [
+            {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+            {"method": "notifications/initialized"},
+            {"id": 2, "method": "tools/list"},
+        ]
+        wire = "".join(json.dumps({"jsonrpc": "2.0", **message}) + "\n" for message in messages)
+        result = subprocess.run(
+            [PYTHON, str(ROOT / "plugin/bin/codex_mcp_server.py")],
+            input=wire, capture_output=True, encoding="utf-8", check=True, timeout=15,
+            env={**os.environ, "ANTIGRAVITY_CODEX_DATA_DIR": str(self.home), "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        initialize, tools = map(json.loads, result.stdout.splitlines())
+        self.assertEqual(initialize["id"], 1)
+        self.assertEqual(initialize["result"]["protocolVersion"], "2025-03-26")
+        self.assertEqual(initialize["result"]["serverInfo"]["name"], "codex-executor")
+        self.assertEqual(tools["id"], 2)
+        self.assertEqual({tool["name"] for tool in tools["result"]["tools"]}, TOOLS)
+        efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]
+        for tool in tools["result"]["tools"]:
+            properties = tool["inputSchema"]["properties"]
+            if tool["name"] in {"codex_execute", "codex_resume", "codex_parallel"}:
+                self.assertEqual(properties["reasoning_effort"]["enum"], efforts)
+            if tool["name"] == "codex_parallel":
+                fields = properties["tasks"]["items"]["properties"]
+                self.assertEqual(fields["reasoning_effort"]["enum"], efforts)
+
+    def test_cli_and_mcp_forward_reasoning_effort(self):
+        cli = runpy.run_path(str(ROOT / "plugin/bin/codex-dispatch"))
+        mcp = runpy.run_path(str(ROOT / "plugin/bin/codex_mcp_server.py"))
+        batch = self.home / "batch.json"
+        batch.write_text('{"tasks":[{"reasoning_effort":"low"}]}', encoding="utf-8")
+        dispatcher_class = cli["CodexDispatcher"]
+        with (
+            patch.object(dispatcher_class, "__init__", return_value=None),
+            patch.object(dispatcher_class, "start_exec") as start,
+            patch.object(dispatcher_class, "run_parallel", return_value=[]) as parallel,
+            patch.object(dispatcher_class, "resolve_target", return_value={
+                "workdir": str(self.home), "codex_thread_id": "example",
+            }),
+            patch.object(dispatcher_class, "wait_for_task", return_value={"status": "completed"}),
+            patch("builtins.print"),
+        ):
+            server = mcp["CodexMCPServer"]()
+            self.addCleanup(server._pool.shutdown)
+            parser = cli["build_parser"]()
+            for name, arguments, handler in (
+                ("exec", ["--goal", "测试"], start),
+                ("resume", ["example", "测试"], start),
+                ("parallel", ["--spec", str(batch)], parallel),
+            ):
+                cli[f"cmd_{name}"](parser.parse_args([name, "--reasoning-effort", "max", *arguments]))
+                self.assertEqual(handler.call_args.kwargs["reasoning_effort"], "max")
+            for name, arguments, handler in (
+                ("codex_execute", {"workdir": str(self.home)}, start),
+                ("codex_resume", {"target": "example", "instructions": "测试"}, start),
+                ("codex_parallel", {"workdir": str(self.home)}, parallel),
+            ):
+                server._execute_tool(1, name, {**arguments, "reasoning_effort": "ultra"})
+                self.assertEqual(handler.call_args.kwargs["reasoning_effort"], "ultra")
+
+    def test_web_read_only_api_and_live_updates(self):
+        folder = self.home / "sample"
+        folder.mkdir()
+        (folder / "spec.json").write_text(json.dumps({
+            "title": "原型", "model": "sample-model", "reasoning_effort": "medium",
+            "created_at": datetime.now().astimezone().isoformat(),
+        }), encoding="utf-8")
+        (folder / "prompt.md").write_text("任务内容 <script>", encoding="utf-8")
+        (folder / "last_message.md").write_text("已交活", encoding="utf-8")
+        codex_home = self.home / "codex"
+        with patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}), MonitorServer(0, self.home) as server:
+            self.assertEqual(server.server_address[0], "127.0.0.1")
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def get(path):
+                    with urlopen(server.url + path, timeout=5) as response:
+                        self.assertEqual(response.headers["Cache-Control"], "no-store")
+                        return response.read()
+
+                page = get("/").decode()
+                for label in ("对话与干活直播", "任务单", "交活报告", "GPT 剩余额度"):
+                    self.assertIn(label, page)
+                listing = json.loads(get("/api/tasks"))
+                self.assertIsNone(listing["quota"])
+                task, = listing["tasks"]
+                self.assertEqual(task["task_id"], "sample")
+                sessions = codex_home / "sessions"
+                sessions.mkdir(parents=True)
+                (sessions / "rollout-test.jsonl").write_text(json.dumps({
+                    "rate_limits": {
+                        "plan_type": "plus",
+                        "primary": {"used_percent": 90, "window_minutes": 300, "resets_at": 1},
+                        "secondary": {"used_percent": 10, "window_minutes": 10080},
+                    },
+                    "unrelated": "会话私有内容",
+                }), encoding="utf-8")
+                body = get("/api/tasks").decode()
+                quota = json.loads(body)["quota"]
+                self.assertEqual(quota["plan_type"], "plus")
+                self.assertEqual(quota["primary"]["remaining_percent"], 10)
+                self.assertTrue(quota["primary"]["low"])
+                self.assertEqual(quota["primary"]["reset_text"], "已到重置时间，下次调用后刷新")
+                self.assertEqual(quota["secondary"]["remaining_percent"], 90)
+                self.assertFalse(quota["secondary"]["low"])
+                self.assertNotIn("会话私有内容", body)
+                detail = json.loads(get("/api/task/sample"))
+                self.assertEqual((task["model"], task["reasoning_effort"]), ("sample-model", "medium"))
+                self.assertEqual(detail["task"]["input_tokens"], 0)
+                self.assertEqual(detail["timeline"][0]["kind"], "planner")
+                self.assertEqual(detail["prompt"], "任务内容 <script>")
+                self.assertEqual(detail["report"]["final_message"], "已交活")
+                (folder / "events.jsonl").write_text(
+                    '{"type":"error","message":"测试事件"}\n'
+                    '{"type":"turn.completed","usage":{"input_tokens":20,"cached_input_tokens":5,'
+                    '"output_tokens":4}}\n', encoding="utf-8",
+                )
+                detail = json.loads(get("/api/task/sample"))
+                self.assertEqual(detail["timeline"][1]["detail"], "测试事件")
+                self.assertEqual(detail["task"]["input_tokens"], 20)
+                self.assertEqual(json.loads(get("/api/usage/today")), {
+                    "input_tokens": 20, "cached_input_tokens": 5, "output_tokens": 4, "cache_hit_rate": 0.25,
+                })
+                for invalid in ("absent", "%2e%2e", "%5csecret"):
+                    with self.assertRaises(HTTPError) as error:
+                        get(f"/api/task/{invalid}")
+                    self.assertEqual(error.exception.code, 404)
+                    error.exception.close()
+                connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                try:
+                    connection.request("GET", "/api/tasks", headers={"Host": "example.invalid"})
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 403)
+                    response.read()
+                finally:
+                    connection.close()
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+
+    def test_live_and_exited_process_detection(self):
+        self.assertFalse(stale_pid(os.getpid()))
+        with subprocess.Popen([PYTHON, "-c", "pass"]) as process:
+            process.wait(timeout=10)
+            self.assertTrue(stale_pid(process.pid))
+
+    def test_dispatch_records_unicode_and_cancels_active_process(self):
+        spec = importlib.util.spec_from_file_location("release_engine", ROOT / "plugin/bin/codex_engine.py")
+        engine = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(engine)
+        fake = self.home / "fake_codex.py"
+        fake.write_text(
+            "import json, sys, time\n"
+            "assert sys.stdin.read().strip() == '验收任务'\n"
+            "print(json.dumps({'type': 'item.completed', 'item': "
+            "{'type': 'agent_message', 'text': '完成'}}), flush=True)\n"
+            "for count in (10, 20):\n"
+            "    print(json.dumps({'type': 'turn.completed', 'usage': "
+            "{'input_tokens': count, 'cached_input_tokens': 2, 'output_tokens': 3}}), flush=True)\n"
+            "if len(sys.argv) > 1: time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        exec_command = [PYTHON, "-X", "utf8", str(fake)]
+        with (
+            patch.object(engine, "RUNS_DIR", self.home / "runs"),
+            patch.object(engine, "resolve_codex_bin", return_value=PYTHON),
+            patch.object(engine, "codex_command", side_effect=[exec_command, exec_command + ["wait"]]) as command,
+        ):
+            dispatcher = engine.CodexDispatcher()
+            with self.assertRaisesRegex(ValueError, "reasoning_effort"):
+                dispatcher.start_exec(workdir=str(self.home), reasoning_effort="invalid")
+            first = dispatcher.start_exec(
+                workdir=str(self.home), prompt="验收任务", resume_thread_id="fake-id",
+                model="sample-model", reasoning_effort="xhigh",
+            )
+            done = dispatcher.wait_for_task(first.task_id, wait_seconds=10)
+            self.assertEqual((done["status"], done["final_message"]), ("completed", "完成"))
+            argv = command.call_args.args
+            self.assertEqual(argv[argv.index("-c") + 1], 'model_reasoning_effort="xhigh"')
+            usage = {"input_tokens": 30, "cached_input_tokens": 4, "output_tokens": 6}
+            for record in (done, json.loads((first.run_dir / "spec.json").read_text(encoding="utf-8"))):
+                self.assertEqual((record["model"], record["reasoning_effort"]), ("sample-model", "xhigh"))
+                self.assertEqual(record["usage"], usage)
+            second = dispatcher.start_exec(workdir=str(self.home), prompt="验收任务", resume_thread_id="fake-id")
+            try:
+                stopped = dispatcher.cancel_task(second.task_id)
+                self.assertEqual(stopped["status"], "cancelled")
+                self.assertIsNotNone(second.proc.poll())
+            finally:
+                if second.proc.poll() is None:
+                    second.proc.kill()
+                second.proc.wait(timeout=10)
+                second.done_event.wait(timeout=10)
+
+            with (
+                patch.object(dispatcher, "start_exec", return_value=SimpleNamespace(task_id="example")) as start,
+                patch.object(dispatcher, "wait_for_task", return_value={"status": "completed"}),
+            ):
+                dispatcher.run_parallel(
+                    workdir=str(self.home), tasks=[{}, {"reasoning_effort": "low"}],
+                    use_worktrees=False, max_concurrency=1, reasoning_effort="high",
+                )
+                self.assertEqual([call.kwargs["reasoning_effort"] for call in start.call_args_list],
+                                 ["high", "low"])
+
+    def test_web_command_line(self):
+        script = ROOT / "monitor/src/web_monitor.py"
+        self.assertIn("--no-browser", run(script, "--help").stdout)
+        self.assertIn("--runs-dir", run(script, "--help").stdout)

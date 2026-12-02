@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Codex 实时监工</title>
+<style>
+:root { color-scheme: light dark; --paper:#f6f7f2; --card:#fff; --ink:#172e28; --muted:#50655e; --line:#d6dfd8; --accent:#146451; --selected:#e0f1e9; }
+@media (prefers-color-scheme: dark) {
+  :root { --paper:#111d19; --card:#1b2924; --ink:#e4f3ec; --muted:#acc6ba; --line:#40574d; --accent:#87dec0; --selected:#273f36; }
+}
+* { box-sizing:border-box; }
+body { margin:0; background:var(--paper); color:var(--ink); font:16px/1.5 system-ui,sans-serif; }
+header, main { max-width:1280px; margin:auto; padding:clamp(16px,4vw,40px); }
+header { display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; padding-bottom:0; }
+h1 { font-size:clamp(24px,4vw,42px); margin:0; letter-spacing:-.035em; }
+h2 { font-size:18px; margin:0 0 12px; overflow-wrap:anywhere; }
+main { display:grid; grid-template-columns:minmax(180px,260px) minmax(0,1fr); gap:18px; }
+aside, section { min-width:0; padding:18px; border:1px solid var(--line); border-radius:16px; background:var(--card); }
+button { font:inherit; color:inherit; background:transparent; border:1px solid transparent; border-radius:8px; padding:8px 12px; cursor:pointer; }
+button:hover, button[aria-pressed=true] { background:var(--selected); color:var(--accent); }
+button:focus-visible { outline:2px solid var(--accent); }
+#tasks { max-height:70vh; overflow:auto; }
+#tasks button { display:block; width:100%; text-align:left; overflow-wrap:anywhere; }
+#tasks small { display:block; color:var(--muted); }
+nav { display:flex; flex-wrap:wrap; gap:4px; border-bottom:1px solid var(--line); padding-bottom:10px; }
+pre { margin:10px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; font:14px/1.65 ui-monospace,monospace; }
+article { border-bottom:1px solid var(--line); padding:12px 0; }
+#today-usage, #task-banner { padding:10px 14px; border-radius:10px; background:var(--selected); overflow-wrap:anywhere; }
+#today-usage { flex-basis:100%; margin:0; }
+#task-banner { margin:0 0 12px; }
+#connection { color:var(--muted); margin:0; }
+#quota { flex-basis:100%; }
+#quota h2 { margin:0 0 4px; }
+#quota-status { color:var(--muted); margin:0; }
+.quota-windows { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr)); gap:12px 24px; }
+.quota-windows:not(:empty) { margin-top:12px; }
+.quota-windows progress { width:100%; display:block; margin:5px 0; accent-color:var(--accent); }
+.quota-window-low { color:#b42318; }
+.quota-window-low progress { accent-color:currentColor; }
+@media (prefers-color-scheme: dark) { .quota-window-low { color:#ffada5; } }
+@media (max-width:650px) { main { grid-template-columns:1fr; } #tasks { max-height:220px; } }
+</style>
+<header>
+  <h1>Codex 实时监工</h1>
+  <p id="connection" role="status">正在读取派单记录…</p>
+  <p id="today-usage">今日 Token 用量 · 正在读取…</p>
+  <section id="quota" aria-labelledby="quota-title">
+    <h2 id="quota-title">GPT 剩余额度</h2>
+    <p id="quota-status">正在读取额度…</p>
+    <div id="quota-windows" class="quota-windows"></div>
+  </section>
+</header>
+<main>
+  <aside><h2>最近派单</h2><div id="tasks"></div></aside>
+  <section>
+    <h2 id="title">任务详情</h2>
+    <p id="task-banner" hidden></p>
+    <nav aria-label="任务详情视图">
+      <button data-page="timeline" aria-pressed="true">💬 对话与干活直播</button>
+      <button data-page="prompt" aria-pressed="false">任务单</button>
+      <button data-page="report" aria-pressed="false">交活报告</button>
+    </nav>
+    <div id="detail"></div>
+  </section>
+</main>
+<script>
+const byId = id => document.getElementById(id);
+const statusLabels = new Map(Object.entries({
+  running:'正在干活', completed:'已完成', failed:'失败', cancelled:'已取消', pending:'等候执行'
+}));
+const effortLabels = new Map(Object.entries({
+  low:'低', medium:'中', high:'高', xhigh:'超高', max:'极高', ultra:'极限'
+}));
+const number = value => value.toLocaleString('zh-CN');
+const configuration = task =>
+  (task.model || '默认模型') + ' · ' +
+  (effortLabels.get(task.reasoning_effort) || task.reasoning_effort || '默认档');
+const tokens = task =>
+  `输入 ${number(task.input_tokens)} · 缓存 ${number(task.cached_input_tokens)} · 输出 ${number(task.output_tokens)} Token`;
+const element = (tag, text) => {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  return node;
+};
+let selected, manual = false, page = 'timeline', snapshot, selectionVersion = 0;
+let taskKey, detailKey, quotaKey;
+const tabs = document.querySelectorAll('nav button');
+for (const tab of tabs) {
+  tab.onclick = () => {
+    page = tab.dataset.page;
+    for (const button of tabs) button.setAttribute('aria-pressed', button === tab);
+    render();
+  };
+}
+function render() {
+  const task = snapshot?.task;
+  const banner = byId('task-banner');
+  banner.hidden = !task;
+  if (task) {
+    const text = `${configuration(task)} · 用时 ${Math.floor(task.duration_seconds)} 秒 · ${tokens(task)}`;
+    if (banner.textContent !== text) banner.textContent = text;
+  }
+  const key = JSON.stringify([page, snapshot?.task.task_id, snapshot?.task.title, snapshot?.[page]]);
+  if (key === detailKey) return;
+  detailKey = key;
+  const target = byId('detail');
+  byId('title').textContent = snapshot?.task.title || '任务详情';
+  target.replaceChildren();
+  if (!snapshot) {
+    target.append(element('p', selected ? '正在读取任务…' : '还没有派单记录。'));
+  } else if (page === 'timeline') {
+    for (const event of snapshot.timeline) {
+      const row = element('article', event.title);
+      if (event.detail) row.append(element('pre', event.detail));
+      target.append(row);
+    }
+    if (!snapshot.timeline.length) target.append(element('p', '等待执行事件…'));
+  } else if (page === 'prompt') {
+    target.append(element('pre', snapshot.prompt || '暂无任务单。'));
+  } else {
+    const report = snapshot.report;
+    target.append(element('pre', report.final_message || '等待交活…'));
+    const facts = [
+      report.exit_code == null ? '' : '退出码 ' + report.exit_code,
+      report.git?.diff_stat,
+      ...(report.errors || [])
+    ].filter(Boolean);
+    if (facts.length) target.append(element('pre', facts.join('\n')));
+    const extra = document.createElement('details');
+    extra.append(element('summary', '完整报告'), element('pre', JSON.stringify(report, null, 2)));
+    target.append(extra);
+  }
+}
+function renderTasks(tasks) {
+  const key = JSON.stringify([selected, tasks.map(task => [task.task_id, task.title, task.status, configuration(task), tokens(task)])]);
+  if (key === taskKey) return;
+  taskKey = key;
+  const target = byId('tasks');
+  target.replaceChildren();
+  for (const task of tasks) {
+    const button = element('button', task.title);
+    button.append(
+      element('small', statusLabels.get(task.status) || task.status),
+      element('small', configuration(task)),
+      element('small', tokens(task))
+    );
+    button.setAttribute('aria-pressed', task.task_id === selected);
+    button.onclick = () => {
+      manual = true;
+      selected = task.task_id;
+      selectionVersion++;
+      snapshot = undefined;
+      renderTasks(tasks);
+      render();
+      poll();
+    };
+    target.append(button);
+  }
+}
+function renderQuota(quota) {
+  const key = JSON.stringify(quota);
+  if (key === quotaKey) return;
+  quotaKey = key;
+  byId('quota-status').textContent = quota?.update_text || '暂无额度记录（执行一次 Codex 后自动显示）';
+  const target = byId('quota-windows');
+  target.replaceChildren();
+  if (!quota) return;
+  for (const [window, fallback] of [[quota.primary, '5小时额度'], [quota.secondary, '7天周额度']]) {
+    const column = document.createElement('div');
+    target.append(column);
+    if (!window) {
+      column.append(element('strong', fallback + ' · 暂无记录'));
+      continue;
+    }
+    column.classList.toggle('quota-window-low', window.low);
+    const label = element('strong', `${window.name} · 剩余 ${number(window.remaining_percent)}%`);
+    const bar = document.createElement('progress');
+    bar.max = 100;
+    bar.value = window.remaining_percent;
+    bar.setAttribute('aria-label', window.name);
+    column.append(label, bar, element('small', window.reset_text));
+  }
+}
+async function get(path) {
+  const response = await fetch(path, {cache:'no-store'});
+  if (!response.ok) throw new Error(response.status);
+  return response.json();
+}
+let timer, polling = false;
+async function poll() {
+  if (polling) return;
+  clearTimeout(timer);
+  polling = true;
+  const version = selectionVersion;
+  try {
+    const [{tasks, quota}, usage] = await Promise.all([get('/api/tasks'), get('/api/usage/today')]);
+    renderQuota(quota);
+    const today = `今日 Token 用量 · 输入 ${number(usage.input_tokens)} · 缓存命中率 ${(usage.cache_hit_rate * 100).toFixed(1)}% · 输出 ${number(usage.output_tokens)}`;
+    if (byId('today-usage').textContent !== today) byId('today-usage').textContent = today;
+    if (version !== selectionVersion) return;
+    if (!manual || !tasks.some(task => task.task_id === selected)) {
+      manual = false;
+      selected = tasks[0]?.task_id;
+    }
+    renderTasks(tasks);
+    const data = selected ? await get('/api/task/' + encodeURIComponent(selected)) : undefined;
+    if (version === selectionVersion) {
+      snapshot = data;
+      byId('connection').textContent = '实时更新 · ' + new Date().toLocaleTimeString('zh-CN');
+      render();
+    }
+  } catch {
+    byId('connection').textContent = '读取失败，稍后自动重试';
+  } finally {
+    polling = false;
+    timer = setTimeout(poll, version === selectionVersion ? 1000 : 0);
+  }
+}
+render();
+poll();
+</script>
+</html>

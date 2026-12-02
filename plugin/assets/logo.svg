@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <!-- 12% margin around artwork (safe box: 32..224) -->
+  <rect x="32" y="32" width="192" height="192" rx="42" fill="#0F172A" stroke="#38BDF8" stroke-width="8"/>
+  <!-- Planner hierarchy nodes (left/top) -->
+  <circle cx="84" cy="86" r="14" fill="#38BDF8"/>
+  <circle cx="84" cy="138" r="11" fill="#818CF8"/>
+  <circle cx="84" cy="178" r="11" fill="#818CF8"/>
+  <path d="M84 100V167" stroke="#818CF8" stroke-width="6" stroke-linecap="round"/>
+  <path d="M98 86H132" stroke="#38BDF8" stroke-width="6" stroke-linecap="round"/>
+  <path d="M95 138H122" stroke="#818CF8" stroke-width="6" stroke-linecap="round"/>
+  <!-- Executor terminal chevron + bolt (right) -->
+  <rect x="126" y="72" width="76" height="112" rx="18" fill="#1E293B" stroke="#34D399" stroke-width="6"/>
+  <path d="M146 108L164 126L146 144" stroke="#34D399" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M168 148H186" stroke="#FBBF24" stroke-width="8" stroke-linecap="round"/>
+</svg>

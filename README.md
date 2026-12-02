@@ -1,0 +1,89 @@
+# Antigravity + Codex 协作桥
+
+Antigravity 拆需求、写任务单、验收改动。Codex CLI 负责改代码和跑测试。实时监工看板把交接过程放在一个窗口里，随时能看到派了什么活、正在做什么、最后交了什么。
+
+~~~mermaid
+flowchart LR
+    U["你提出需求"] --> A["Antigravity 拆任务并写验收标准"]
+    A -->|"MCP 派单"| C["Codex CLI 改代码、跑测试"]
+    C -->|"写入本机派单记录"| M["实时监工看板"]
+    C -->|"交活报告"| R["Antigravity 核对改动和测试"]
+    R -->|"有遗漏，继续原会话"| C
+    R -->|"验收通过"| U
+~~~
+
+## 一键安装
+
+准备 Python 3.10+、Antigravity 和已完成登录设置的 Codex CLI。使用并行工作树还需要 Git。下载或克隆本仓库后，在仓库根目录运行对应命令。
+
+| 系统 | 安装 | 卸载 |
+| --- | --- | --- |
+| Windows PowerShell | `py -3 install.py` | `py -3 install.py --uninstall` |
+| macOS | `python3 install.py` | `python3 install.py --uninstall` |
+| Linux | `python3 install.py` | `python3 install.py --uninstall` |
+
+Windows 若没有 `py`，可用已加入 PATH 的 `python`。安装器按当前 Python 和插件的位置生成 MCP 配置，并检查 MCP 握手、工具列表和 Codex CLI 版本。安装后重启 Antigravity，启用 **Codex Planner & Executor**。若宿主需要手动添加 MCP 服务，可在其 MCP 设置里合并安装器在 `~/.gemini/config/plugins/codex-executor/mcp_config.json` 生成的 `codex-executor` 条目。
+
+- 加 `--with-desktop-shortcut` 可创建打开网页版的桌面启动文件。
+- 加 `--target-home <目录>` 可安装到其他用户目录或临时目录。卸载时使用同一个目录。
+- 安装会备份已有的同名旧插件。卸载会恢复该备份，并保留派单记录和工作树。
+
+## 派第一单
+
+打开要改的项目，在 Antigravity 说「请先列出修复方案和验收标准，等我确认后交给 Codex 实现」。Antigravity 可以通过 `codex_execute` 派单、用 `codex_task_status` 查看进度、用 `codex_resume` 把验收反馈送回原会话，或用 `codex_parallel` 分发独立子任务。并行任务使用 Git worktree 时，请在验收后根据需要合并分支。
+
+终端也可以用 `codex-dispatch doctor` 和 `codex-dispatch status`。如果终端找不到命令，直接调用安装器打印的启动器绝对路径，或把用户目录下的 `.local/bin` 加入 PATH。Windows 的启动器叫 `codex-dispatch.cmd`。
+
+规划师会按任务轻重选模型和推理强度。改文案、修小问题用轻量模型和 `low`，日常开发用 `medium`，复杂架构、疑难排错或打回重做用更强的模型和 `high` / `xhigh`。可用档位为 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`，选用当前模型支持的档位。省略时由 Codex 配置决定。
+
+MCP 派单、续单和并行都接受 `model` 与 `reasoning_effort`。命令行的 `exec` / `resume` / `parallel` 都接受 `--model` 与 `--reasoning-effort`。并行指令里的模型和档位用于整批任务，单个子任务可以覆盖。
+
+~~~sh
+codex-dispatch exec --goal "把保存按钮的文案改得更清楚" --reasoning-effort low
+~~~
+
+## 打开实时监工
+
+从仓库根目录运行下面的命令，或打开安装器创建的桌面启动文件。
+
+~~~sh
+python3 monitor/src/web_monitor.py
+~~~
+
+Windows 用 `py -3 monitor/src/web_monitor.py`。浏览器会打开 [本机看板](http://127.0.0.1:8765)。左侧选任务，右侧随日志更新 **对话与干活直播**、**任务单** 和 **交活报告**。按 Ctrl+C 停止网页服务。
+
+桌面版和网页版都会把常见命令写成「查看项目文件」「运行自动化测试」等中文动作，并显示规划师的任务摘要和 Codex 的交活总结。任务卡和详情显示模型、推理档位和本单用量。顶部汇总本地当天任务的输入、缓存命中率和输出。已结束的任务按完成日归入统计，其余任务按开始日归入。缓存是输入的一部分，命中率按「缓存 Token ÷ 输入 Token」计算。用量在每轮结束后更新，旧记录缺少汇总时会从事件日志补算。
+
+- **端口被占用**　加 `--port 8766`。
+- **只启动服务**　加 `--no-browser`，再打开终端打印的地址。
+- **日志在别处**　加 `--runs-dir <目录>`，指向包含各任务文件夹的目录。
+- **Linux 原生窗口**　系统安装了 GTK 4 和 Python 的 PyGObject 绑定时，运行 `./monitor/run.sh`。若当前 Python 看不到系统的 `gi`，可在 `monitor/` 内用系统 Python 运行 `-m src.main`。
+
+## 常见问题与安全
+
+- **看板没有任务**　先完成一次派单。默认记录目录是 `~/.gemini/antigravity/plugin_data/codex-executor/runs/`。如果用过 `--target-home`，请用安装器打印的看板命令或指定对应的日志目录。
+- **找不到 Codex**　先在终端运行 `codex --version`。也可给启动 Antigravity 的环境设置 `CODEX_BIN`，值为 Codex 可执行文件的绝对路径。
+- **Windows 怎么停止任务**　在发起任务的 Antigravity 会话里取消。Windows 的 `codex.cmd` 由命令解释器启动，若需要可靠取消，优先配置原生 `codex.exe`。
+- **哪些数据会被看到**　看板只在 IPv4 回环地址提供只读页面。能够访问该本机端口的进程可以读取任务、命令输出和报告。请保管好日志，避免在任务单中写入密钥，并留意 Codex 本身的服务与数据设置。默认派单使用 `workspace-write` 沙箱。
+
+## English quick start
+
+Antigravity plans and reviews. Codex CLI implements the task and runs tests. The local dashboard shows the live timeline, original task brief, and delivery report.
+
+1. Install Python 3.10+, Antigravity and an authenticated Codex CLI. Git is needed for worktree isolation.
+2. Run `py -3 install.py` on Windows or `python3 install.py` on macOS/Linux. Restart Antigravity and enable **Codex Planner & Executor**.
+3. Run `python3 monitor/src/web_monitor.py` (Windows: `py -3 monitor/src/web_monitor.py`). Add `--with-desktop-shortcut` during installation for a desktop launcher.
+4. Run the installer with `--uninstall` to remove it. Task records and worktrees are kept.
+
+The web dashboard and installer use the Python standard library. The optional Linux desktop window uses the system’s GTK 4 and PyGObject.
+
+## 验证与许可 · Verification and license
+
+~~~sh
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
+PYTHONDONTWRITEBYTECODE=1 ./monitor/run.sh --self-check
+~~~
+
+第一条测试安装、MCP、隐私扫描、日志解析和 HTTP 接口。第二条在 Linux 图形会话里用临时数据检查 GTK 窗口的三个页面。Windows 测试可运行 `py -3 -B -m unittest discover -s tests -v`。
+
+MIT，见 [LICENSE](LICENSE)。

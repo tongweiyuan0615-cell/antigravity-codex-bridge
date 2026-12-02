@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""Command-line dispatcher for Antigravity (Planner) -> Codex (Executor)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from codex_engine import (  # noqa: E402
+    CodexDispatcher,
+    PLUGIN_DATA_DIR,
+    RUNS_DIR,
+    REASONING_EFFORTS,
+    build_child_env,
+    codex_command,
+    format_task_report,
+    remove_isolated_worktree,
+    resolve_codex_bin,
+)
+
+
+def cmd_doctor(_args: argparse.Namespace) -> int:
+    info: dict[str, object] = {}
+    try:
+        codex_bin = resolve_codex_bin()
+        info["codex_bin"] = codex_bin
+        ver = subprocess.run(
+            codex_command(codex_bin, "--version"),
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            env=build_child_env(),
+        )
+        info["codex_version"] = ver.stdout.strip() or ver.stderr.strip()
+        info["codex_ok"] = ver.returncode == 0
+    except Exception as exc:
+        info["codex_ok"] = False
+        info["error"] = str(exc)
+
+    codex_home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
+    info["auth_configured"] = (codex_home / "auth.json").is_file()
+    info["config_toml_present"] = (codex_home / "config.toml").is_file()
+    info["plugin_data_dir"] = str(PLUGIN_DATA_DIR)
+    print(json.dumps(info, ensure_ascii=False, indent=2))
+    return 0 if info.get("codex_ok") else 1
+
+
+def cmd_exec(args: argparse.Namespace) -> int:
+    spec: dict[str, object] = {}
+    if args.spec:
+        spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+
+    prompt_text = args.prompt or str(spec.get("prompt", ""))
+    if prompt_text == "-" or (
+        not sys.stdin.isatty()
+        and not any([prompt_text, args.goal, spec.get("goal"), args.step, spec.get("steps")])
+    ):
+        prompt_text = sys.stdin.read()
+
+    workdir = args.workdir or str(spec.get("workdir") or os.getcwd())
+    title = args.title or str(spec.get("title") or "")
+    goal = args.goal or str(spec.get("goal") or "")
+    context = args.context or str(spec.get("context") or "")
+    steps = args.step or spec.get("steps")
+    target_files = args.file or spec.get("target_files")
+    acceptance = args.accept or spec.get("acceptance_criteria")
+    constraints = args.constraint or spec.get("constraints")
+    sandbox = args.sandbox or str(spec.get("sandbox") or "workspace-write")
+    isolate_wt = bool(args.worktree or spec.get("isolate_worktree", False))
+    model = args.model or str(spec.get("model") or "")
+    search = bool(args.search or spec.get("search", False))
+    add_dirs = args.add_dir or spec.get("add_dirs")
+
+    if not any([goal.strip(), prompt_text.strip(), steps]):
+        print("Error: Provide --goal, --spec, --step, or a prompt.", file=sys.stderr)
+        return 2
+
+    dispatcher = CodexDispatcher()
+    handle = dispatcher.start_exec(
+        workdir=workdir,
+        title=title,
+        goal=goal,
+        prompt=prompt_text,
+        context=context,
+        steps=list(steps) if isinstance(steps, list) else None,
+        target_files=list(target_files) if isinstance(target_files, list) else None,
+        acceptance_criteria=list(acceptance) if isinstance(acceptance, list) else None,
+        constraints=list(constraints) if isinstance(constraints, list) else None,
+        sandbox=sandbox,
+        isolate_worktree=isolate_wt,
+        add_dirs=list(add_dirs) if isinstance(add_dirs, list) else None,
+        model=model,
+        reasoning_effort=args.reasoning_effort or spec.get("reasoning_effort", ""),
+        search=search,
+    )
+    result = dispatcher.wait_for_task(handle.task_id, wait_seconds=args.wait)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(format_task_report(result))
+    return 0 if result.get("status") in ("completed", "running") else 1
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    instructions = args.instructions or ""
+    if instructions == "-" or (not instructions and not sys.stdin.isatty()):
+        instructions = sys.stdin.read()
+    if not instructions.strip():
+        print("Error: Follow-up instructions are required for resume.", file=sys.stderr)
+        return 2
+
+    dispatcher = CodexDispatcher()
+    resolved = dispatcher.resolve_target(args.target)
+    workdir = args.workdir or resolved.get("workdir") or os.getcwd()
+    sandbox = args.sandbox or resolved.get("sandbox") or "workspace-write"
+    model = args.model or resolved.get("model") or ""
+
+    handle = dispatcher.start_exec(
+        workdir=workdir,
+        title=args.title or f"Resume {args.target}",
+        prompt=instructions,
+        sandbox=sandbox,
+        model=model,
+        reasoning_effort=args.reasoning_effort,
+        resume_thread_id=str(resolved["codex_thread_id"]),
+        parent_task_id=resolved.get("parent_task_id"),
+        create_workdir=False,
+    )
+    result = dispatcher.wait_for_task(handle.task_id, wait_seconds=args.wait)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(format_task_report(result))
+    return 0 if result.get("status") in ("completed", "running") else 1
+
+
+def cmd_parallel(args: argparse.Namespace) -> int:
+    payload = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    if isinstance(payload, list):
+        tasks = payload
+        workdir = args.workdir or os.getcwd()
+        use_wt = not args.no_worktrees
+        concurrency = args.concurrency or 3
+        sandbox = args.sandbox or "workspace-write"
+        model = args.model or ""
+    else:
+        tasks = payload.get("tasks") or []
+        workdir = args.workdir or payload.get("workdir") or os.getcwd()
+        use_wt = (
+            False
+            if args.no_worktrees
+            else bool(payload.get("use_worktrees", True))
+        )
+        concurrency = args.concurrency or int(payload.get("max_concurrency", 3))
+        sandbox = args.sandbox or str(payload.get("sandbox") or "workspace-write")
+        model = args.model or str(payload.get("model") or "")
+
+    dispatcher = CodexDispatcher()
+    results = dispatcher.run_parallel(
+        workdir=workdir,
+        tasks=tasks,
+        use_worktrees=use_wt,
+        max_concurrency=concurrency,
+        default_sandbox=sandbox,
+        default_model=model,
+        reasoning_effort=args.reasoning_effort or (
+            payload.get("reasoning_effort", "") if isinstance(payload, dict) else ""
+        ),
+        wait_seconds=args.wait,
+    )
+    if args.json:
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+    else:
+        for idx, res in enumerate(results, 1):
+            print(f"=== Subtask {idx}/{len(results)} ===")
+            print(format_task_report(res))
+    all_ok = all(r.get("status") in ("completed", "running") for r in results)
+    return 0 if all_ok else 1
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    dispatcher = CodexDispatcher()
+    if not args.task_id:
+        recent = dispatcher.list_recent_tasks(limit=args.limit)
+        print(json.dumps(recent, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cancel:
+        res = dispatcher.cancel_task(args.task_id)
+    else:
+        res = dispatcher.wait_for_task(args.task_id, wait_seconds=args.wait)
+
+    if args.cleanup_worktree:
+        wt = res.get("worktree")
+        if wt and wt.get("repo_toplevel") and wt.get("worktree_root"):
+            cleanup = remove_isolated_worktree(
+                wt["repo_toplevel"],
+                wt["worktree_root"],
+                wt.get("worktree_branch"),
+                delete_branch=args.delete_branch,
+            )
+            res["worktree_cleanup"] = cleanup
+            res_path = RUNS_DIR / args.task_id / "result.json"
+            if res_path.is_file():
+                res_path.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(format_task_report(res))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="codex-dispatch",
+        description="Dispatch structured implementation specs from Antigravity Planner to Codex CLI.",
+    )
+    sub = p.add_subparsers(dest="subcommand", required=True)
+
+    sub.add_parser("doctor", help="Check Codex CLI binary, version, and local setup.")
+
+    pe = sub.add_parser("exec", help="Execute a structured task spec in Codex.")
+    pe.add_argument("prompt", nargs="?", default="", help="Prompt text or '-' for stdin.")
+    pe.add_argument("-C", "--workdir", default="", help="Target project directory.")
+    pe.add_argument("--spec", default="", help="Path to JSON task specification file.")
+    pe.add_argument("--title", default="", help="Short task title.")
+    pe.add_argument("--goal", default="", help="Task objective.")
+    pe.add_argument("--context", default="", help="Architectural context from Planner.")
+    pe.add_argument("--step", action="append", help="Implementation step (repeatable).")
+    pe.add_argument("--file", action="append", help="Target file path (repeatable).")
+    pe.add_argument("--accept", action="append", help="Acceptance criterion (repeatable).")
+    pe.add_argument("--constraint", action="append", help="Guardrail/constraint (repeatable).")
+    pe.add_argument("-s", "--sandbox", default="", choices=["", "read-only", "workspace-write", "danger-full-access"])
+    pe.add_argument("--worktree", action="store_true", help="Run in an isolated Git worktree.")
+    pe.add_argument("--add-dir", action="append", help="Additional writable directory.")
+    pe.add_argument("-m", "--model", default="", help="Optional Codex model override.")
+    pe.add_argument("--search", action="store_true", help="Enable Codex web search.")
+    pe.add_argument("--wait", type=float, default=600.0, help="Max seconds to wait synchronously.")
+    pe.add_argument("--json", action="store_true", help="Print raw JSON result.")
+
+    pr = sub.add_parser("resume", help="Resume an existing Codex session by task_id or thread_id.")
+    pr.add_argument("target", help="Previous task_id or Codex thread_id (UUID).")
+    pr.add_argument("instructions", nargs="?", default="", help="Follow-up feedback or '-' for stdin.")
+    pr.add_argument("-C", "--workdir", default="", help="Override working directory.")
+    pr.add_argument("--title", default="", help="Optional label for this resume turn.")
+    pr.add_argument("-s", "--sandbox", default="", choices=["", "read-only", "workspace-write", "danger-full-access"])
+    pr.add_argument("-m", "--model", default="", help="Optional Codex model override.")
+    pr.add_argument("--wait", type=float, default=600.0, help="Max seconds to wait synchronously.")
+    pr.add_argument("--json", action="store_true", help="Print raw JSON result.")
+
+    pp = sub.add_parser("parallel", help="Run a batch of independent tasks concurrently.")
+    pp.add_argument("--spec", required=True, help="JSON file containing task list or batch object.")
+    pp.add_argument("-C", "--workdir", default="", help="Base repository/workspace directory.")
+    pp.add_argument("--no-worktrees", action="store_true", help="Disable automatic Git worktree isolation.")
+    pp.add_argument("--concurrency", type=int, default=0, help="Max parallel Codex processes.")
+    pp.add_argument("-s", "--sandbox", default="", choices=["", "read-only", "workspace-write", "danger-full-access"])
+    pp.add_argument("-m", "--model", default="", help="Optional Codex model override.")
+    pp.add_argument("--wait", type=float, default=600.0, help="Max seconds to wait for batch.")
+    pp.add_argument("--json", action="store_true", help="Print raw JSON results.")
+
+    for command in (pe, pr, pp):
+        command.add_argument(
+            "--reasoning-effort", choices=REASONING_EFFORTS, default="",
+            help="Optional Codex reasoning effort override.",
+        )
+
+    ps = sub.add_parser("status", help="List recent tasks or inspect/wait/cancel a specific task_id.")
+    ps.add_argument("task_id", nargs="?", default="", help="Task ID to inspect.")
+    ps.add_argument("--wait", type=float, default=0.2, help="Seconds to wait if task is still running.")
+    ps.add_argument("--cancel", action="store_true", help="Cancel a running task.")
+    ps.add_argument("--cleanup-worktree", action="store_true", help="Remove temporary Git worktree.")
+    ps.add_argument("--delete-branch", action="store_true", help="Also delete temporary codex/<task_id> branch.")
+    ps.add_argument("--limit", type=int, default=15, help="Max tasks when listing.")
+    ps.add_argument("--json", action="store_true", help="Print raw JSON output.")
+
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    handlers = {
+        "doctor": cmd_doctor,
+        "exec": cmd_exec,
+        "resume": cmd_resume,
+        "parallel": cmd_parallel,
+        "status": cmd_status,
+    }
+    try:
+        return handlers[args.subcommand](args)
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
