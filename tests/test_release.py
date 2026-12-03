@@ -21,7 +21,7 @@ from monitor.src.web_monitor import MonitorServer
 
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON = sys.executable
-TOOLS = {"codex_execute", "codex_resume", "codex_parallel", "codex_task_status"}
+TOOLS = {"codex_execute", "codex_resume", "codex_parallel", "codex_task_status", "codex_list_models"}
 
 
 def run(*args, **kwargs):
@@ -159,6 +159,87 @@ class ReleaseTests(unittest.TestCase):
             if tool["name"] == "codex_parallel":
                 fields = properties["tasks"]["items"]["properties"]
                 self.assertEqual(fields["reasoning_effort"]["enum"], efforts)
+            if tool["name"] == "codex_list_models":
+                self.assertEqual(properties, {})
+                self.assertFalse(tool["inputSchema"].get("required"))
+
+    def write_models_cache(self):
+        cache = self.home / "models_cache.json"
+        cache.write_text(json.dumps({"models": [
+            {
+                "slug": "example-coding",
+                "display_name": "示例编码模型",
+                "description": "适合复杂代码任务",
+                "visibility": "list",
+                "supported_reasoning_levels": [
+                    {"effort": "medium", "description": "Balanced"},
+                    {"effort": "xhigh"},
+                ],
+            },
+            {"slug": "example-hidden", "visibility": "hide"},
+            {"slug": "example-public", "visibility": "public"},
+            {"slug": "example-default", "visibility": "default"},
+            {"slug": "example-unspecified"},
+            {"display_name": "Missing slug"},
+        ]}, ensure_ascii=False), encoding="utf-8")
+        return cache
+
+    def test_list_available_models(self):
+        engine = runpy.run_path(str(ROOT / "plugin/bin/codex_engine.py"))
+        list_models = engine["list_available_models"]
+        self.assertEqual(list_models(self.home), [])
+        cache = self.write_models_cache()
+        with patch.dict(os.environ, {"CODEX_HOME": str(self.home)}):
+            models = list_models()
+            self.assertEqual(list_models(self.home / "missing"), [])
+        self.assertEqual([model["slug"] for model in models], [
+            "example-coding", "example-public", "example-default", "example-unspecified",
+        ])
+        self.assertEqual(models[0], {
+            "slug": "example-coding", "display_name": "示例编码模型",
+            "description": "适合复杂代码任务", "efforts": ["medium", "xhigh"],
+        })
+        self.assertEqual(models[-1]["efforts"], [])
+        default_home = self.home / ".codex"
+        default_home.mkdir()
+        cache = cache.rename(default_home / cache.name)
+        with patch.dict(os.environ, {"CODEX_HOME": ""}), patch.object(Path, "home", return_value=self.home):
+            self.assertEqual(list_models(), models)
+        cache.write_text("{", encoding="utf-8")
+        self.assertEqual(list_models(default_home), [])
+
+    def test_codex_list_models(self):
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "codex_list_models"}}
+        with patch.dict(os.environ, {
+            "CODEX_HOME": str(self.home), "ANTIGRAVITY_CODEX_DATA_DIR": str(self.home),
+        }):
+            for has_cache in (False, True):
+                with self.subTest(has_cache=has_cache):
+                    if has_cache:
+                        self.write_models_cache()
+                    response = run("plugin/bin/codex_mcp_server.py", input=json.dumps(request) + "\n")
+                    result = json.loads(response.stdout)["result"]
+                    self.assertFalse(result["isError"])
+                    report = result["content"][0]["text"]
+                    if has_cache:
+                        self.assertIn("example-coding (示例编码模型)", report)
+                        self.assertIn("medium, xhigh", report)
+                        self.assertNotIn("example-hidden", report)
+                    else:
+                        self.assertIn("No visible models", report)
+
+    def test_cli_models(self):
+        cli = ("plugin/bin/codex-dispatch", "models")
+        with patch.dict(os.environ, {"CODEX_HOME": str(self.home)}):
+            self.assertEqual(json.loads(run(*cli, "--json").stdout), [])
+            self.assertIn("No visible models", run(*cli).stdout)
+            self.write_models_cache()
+            models = json.loads(run(*cli, "--json").stdout)
+            report = run(*cli).stdout
+        self.assertEqual(models[0]["slug"], "example-coding")
+        self.assertEqual(models[0]["efforts"], ["medium", "xhigh"])
+        self.assertIn("适合复杂代码任务", report)
+        self.assertNotIn("example-hidden", report)
 
     def test_cli_and_mcp_forward_reasoning_effort(self):
         cli = runpy.run_path(str(ROOT / "plugin/bin/codex-dispatch"))

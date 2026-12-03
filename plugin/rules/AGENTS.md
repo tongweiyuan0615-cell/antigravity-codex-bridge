@@ -29,11 +29,12 @@ Match planning depth to task complexity:
 
 - **Language & Readability (Plain Chinese Specs)**:
   - The user monitors your dispatches in the **Codex Live Monitor**. Write `title`, `goal`, `context`, `steps`, `acceptance_criteria`, and `codex_resume` feedback in **clear, plain Chinese** (lead with what user-visible problem is being solved in everyday terms; keep exact file paths/code identifiers concise in backticks), and instruct Codex to write its final summary in plain Chinese too.
-- **按任务轻重选模型和推理强度**：
-  - 改文案、小修补优先选能胜任的轻量模型，并传 `reasoning_effort="low"`。
-  - 常规开发选适合项目的通用模型，用 `medium`。
-  - 复杂架构、疑难排错、验收打回返工选更强的模型，用 `high` 或 `xhigh`。任务确有需要且模型支持时可用 `max` 或 `ultra`。
-  - **质量优先，绝不因剩余额度偏低而降级**：永远只按任务本身的实际难度选择最能把活干好的模型和推理强度，不为了省额度而妥协降档，避免质量打折或反复返工得不偿失。
+- **动态选模型和推理强度**
+  - 每次新对话首次派单前先调用 `codex_list_models`，读取当前账号的本机模型清单。用模型描述判断能力是否适合任务，从返回的 `slug` 和推理档位选值。清单为空时沿用 Codex 当前配置。
+  - 只有极简单的文案或小改才用能胜任的轻量模型和 `low`。
+  - 常规开发选当前适合项目的主力编码模型，配 `medium` 或 `high`。
+  - 核心架构、科研算法、疑难排错和验收返工直接用当前最强且适合任务的旗舰模型，配 `high` 或 `xhigh`。任务确有需要且模型支持时可用 `max` 或 `ultra`。
+  - **质量优先，充分利用订阅额度。** 按任务难度选最能把活干好的模型和充足的推理强度，绝不为了节省额度而降级凑合。
   - 派单、续单和并行时都可指定 `model` 和 `reasoning_effort`，并行子任务可按各自难度覆盖整批设置。使用命令行时传 `--model` 和 `--reasoning-effort`。
   - 任务单、打回意见和面向用户的交活汇报都用通俗中文，先说要解决什么、做了什么、验证结果怎样。
 - **Primary Interface (MCP Tools)**:

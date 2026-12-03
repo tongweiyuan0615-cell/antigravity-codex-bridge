@@ -21,7 +21,9 @@ from codex_engine import (  # noqa: E402
     REASONING_EFFORTS,
     build_child_env,
     codex_command,
+    format_models_report,
     format_task_report,
+    list_available_models,
     remove_isolated_worktree,
     resolve_codex_bin,
 )
@@ -52,6 +54,15 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     info["plugin_data_dir"] = str(PLUGIN_DATA_DIR)
     print(json.dumps(info, ensure_ascii=False, indent=2))
     return 0 if info.get("codex_ok") else 1
+
+
+def cmd_models(args: argparse.Namespace) -> int:
+    models = list_available_models()
+    if args.json:
+        print(json.dumps(models, ensure_ascii=True, indent=2))
+    else:
+        print(format_models_report(models))
+    return 0
 
 
 def cmd_exec(args: argparse.Namespace) -> int:
@@ -228,6 +239,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="subcommand", required=True)
 
     sub.add_parser("doctor", help="Check Codex CLI binary, version, and local setup.")
+    pm = sub.add_parser("models", help="List selectable models from the local Codex cache.")
+    pm.add_argument("--json", action="store_true", help="Print the model list as JSON.")
 
     pe = sub.add_parser("exec", help="Execute a structured task spec in Codex.")
     pe.add_argument("prompt", nargs="?", default="", help="Prompt text or '-' for stdin.")
@@ -291,6 +304,7 @@ def main() -> int:
     args = parser.parse_args()
     handlers = {
         "doctor": cmd_doctor,
+        "models": cmd_models,
         "exec": cmd_exec,
         "resume": cmd_resume,
         "parallel": cmd_parallel,

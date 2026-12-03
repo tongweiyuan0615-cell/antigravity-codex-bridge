@@ -19,7 +19,9 @@ from codex_engine import (  # noqa: E402
     CodexDispatcher,
     RUNS_DIR,
     REASONING_EFFORTS,
+    format_models_report,
     format_task_report,
+    list_available_models,
     remove_isolated_worktree,
 )
 
@@ -263,6 +265,11 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "codex_list_models",
+        "description": "Read selectable models and their supported reasoning efforts from the local Codex cache.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
 ]
 
 
@@ -438,6 +445,9 @@ class CodexMCPServer:
                             json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8"
                         )
             return format_task_report(res), res.get("status") == "failed"
+
+        if name == "codex_list_models":
+            return format_models_report(list_available_models()), False
 
         raise ValueError(f"Unknown tool: {name}")
 

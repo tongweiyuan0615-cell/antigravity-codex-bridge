@@ -28,6 +28,57 @@ REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
 USAGE_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens")
 
 
+def list_available_models(codex_home: Path | None = None) -> list[dict]:
+    """Return the selectable models from the local Codex cache."""
+    if codex_home is None:
+        configured_home = os.environ.get("CODEX_HOME")
+        codex_home = Path(configured_home) if configured_home else Path.home() / ".codex"
+    cache_path = codex_home.expanduser() / "models_cache.json"
+    try:
+        cache = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+
+    entries = cache.get("models") if isinstance(cache, dict) else None
+    if not isinstance(entries, list):
+        return []
+
+    models = []
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("visibility") not in (None, "list", "public", "default"):
+            continue
+        slug = entry.get("slug")
+        if not isinstance(slug, str) or not slug.strip():
+            continue
+        levels = entry.get("supported_reasoning_levels")
+        efforts = []
+        if isinstance(levels, list):
+            for level in levels:
+                effort = level.get("effort") if isinstance(level, dict) else None
+                if isinstance(effort, str) and effort and effort not in efforts:
+                    efforts.append(effort)
+        models.append({
+            "slug": slug,
+            "display_name": entry.get("display_name") or slug,
+            "description": entry.get("description") or "",
+            "efforts": efforts,
+        })
+    return models
+
+
+def format_models_report(models: list[dict]) -> str:
+    if not models:
+        return "No visible models found in the local Codex cache (models_cache.json)."
+
+    lines = ["Available models from the local Codex cache:"]
+    for model in models:
+        efforts = ", ".join(model["efforts"]) or "not listed"
+        lines.append(f"- {model['slug']} ({model['display_name']}) — reasoning efforts: {efforts}")
+        if model["description"]:
+            lines.append(f"  {model['description']}")
+    return "\n".join(lines)
+
+
 def validate_reasoning_effort(value: str) -> None:
     if value != "" and value not in REASONING_EFFORTS:
         raise ValueError(f"reasoning_effort must be one of {', '.join(REASONING_EFFORTS)}.")

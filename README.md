@@ -34,7 +34,9 @@ Windows 若没有 `py`，可用已加入 PATH 的 `python`。安装器按当前 
 
 终端也可以用 `codex-dispatch doctor` 和 `codex-dispatch status`。如果终端找不到命令，直接调用安装器打印的启动器绝对路径，或把用户目录下的 `.local/bin` 加入 PATH。Windows 的启动器叫 `codex-dispatch.cmd`。
 
-规划师会按任务轻重选模型和推理强度。改文案、修小问题用轻量模型和 `low`，日常开发用 `medium`，复杂架构、疑难排错或打回重做用更强的模型和 `high` / `xhigh`。可用档位为 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`，选用当前模型支持的档位。省略时由 Codex 配置决定。
+规划师在新对话首次派单前调用 `codex_list_models`，从本机 Codex 模型缓存查看可选模型及其支持的推理档位。命令行可用 `codex-dispatch models` 查看清单，或用 `codex-dispatch models --json` 获取 JSON 数组。缓存位于 `$CODEX_HOME/models_cache.json`，默认路径为 `~/.codex/models_cache.json`，内容随本机 Codex 刷新。
+
+常规开发用主力编码模型和 `medium` / `high`，核心架构、科研算法、疑难排错和返工用当前最强的适配模型和 `high` / `xhigh`，仅极简单的文案或小改用轻量档。选型以质量为先，充分利用订阅额度。清单为空时可省略选型参数，沿用 Codex 配置。
 
 MCP 派单、续单和并行都接受 `model` 与 `reasoning_effort`。命令行的 `exec` / `resume` / `parallel` 都接受 `--model` 与 `--reasoning-effort`。并行指令里的模型和档位用于整批任务，单个子任务可以覆盖。
 
