@@ -87,6 +87,11 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "default": "workspace-write",
                     "description": "Codex execution sandbox policy. Default is 'workspace-write'.",
                 },
+                "audit_only": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Request a read-only design audit in the prompt. Sandbox permissions stay as selected.",
+                },
                 "isolate_worktree": {
                     "type": "boolean",
                     "default": False,
@@ -341,6 +346,7 @@ class CodexMCPServer:
                 acceptance_criteria=args.get("acceptance_criteria"),
                 constraints=args.get("constraints"),
                 sandbox=str(args.get("sandbox") or "workspace-write"),
+                audit_only=args.get("audit_only", False),
                 isolate_worktree=bool(args.get("isolate_worktree", False)),
                 add_dirs=args.get("add_dirs"),
                 model=str(args.get("model", "")),

@@ -14,7 +14,7 @@ import threading
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.request import ProxyHandler, build_opener
 
 from monitor.src.run_reader import stale_pid
 from monitor.src.web_monitor import MonitorServer
@@ -30,6 +30,13 @@ def run(*args, **kwargs):
         encoding="utf-8", timeout=35, check=True,
         env={**os.environ, "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}, **kwargs,
     )
+
+
+def load_engine():
+    spec = importlib.util.spec_from_file_location("release_engine", ROOT / "plugin/bin/codex_engine.py")
+    engine = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(engine)
+    return engine
 
 
 class ReleaseTests(unittest.TestCase):
@@ -151,9 +158,13 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(initialize["result"]["serverInfo"]["name"], "codex-executor")
         self.assertEqual(tools["id"], 2)
         self.assertEqual({tool["name"] for tool in tools["result"]["tools"]}, TOOLS)
-        efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]
+        efforts = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
         for tool in tools["result"]["tools"]:
             properties = tool["inputSchema"]["properties"]
+            if tool["name"] == "codex_execute":
+                self.assertEqual(properties["audit_only"]["type"], "boolean")
+                self.assertIs(properties["audit_only"]["default"], False)
+                self.assertNotIn("audit_only", tool["inputSchema"]["required"])
             if tool["name"] in {"codex_execute", "codex_resume", "codex_parallel"}:
                 self.assertEqual(properties["reasoning_effort"]["enum"], efforts)
             if tool["name"] == "codex_parallel":
@@ -241,7 +252,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("适合复杂代码任务", report)
         self.assertNotIn("example-hidden", report)
 
-    def test_cli_and_mcp_forward_reasoning_effort(self):
+    def test_cli_and_mcp_forward_dispatch_options(self):
         cli = runpy.run_path(str(ROOT / "plugin/bin/codex-dispatch"))
         mcp = runpy.run_path(str(ROOT / "plugin/bin/codex_mcp_server.py"))
         batch = self.home / "batch.json"
@@ -260,20 +271,100 @@ class ReleaseTests(unittest.TestCase):
             server = mcp["CodexMCPServer"]()
             self.addCleanup(server._pool.shutdown)
             parser = cli["build_parser"]()
+            args = parser.parse_args(["exec", "--goal", "测试", "--reasoning-effort", "persistent"])
+            cli["cmd_exec"](args)
+            self.assertEqual(start.call_args.kwargs["reasoning_effort"], "persistent")
             for name, arguments, handler in (
-                ("exec", ["--goal", "测试"], start),
+                ("exec", ["--goal", "测试", "--audit", "-s", "danger-full-access"], start),
                 ("resume", ["example", "测试"], start),
                 ("parallel", ["--spec", str(batch)], parallel),
             ):
                 cli[f"cmd_{name}"](parser.parse_args([name, "--reasoning-effort", "max", *arguments]))
                 self.assertEqual(handler.call_args.kwargs["reasoning_effort"], "max")
+                if name == "exec":
+                    self.assertIs(start.call_args.kwargs["audit_only"], True)
+                    self.assertEqual(start.call_args.kwargs["sandbox"], "danger-full-access")
             for name, arguments, handler in (
-                ("codex_execute", {"workdir": str(self.home)}, start),
+                ("codex_execute", {"workdir": str(self.home), "goal": "审计", "audit_only": True,
+                                   "sandbox": "danger-full-access"}, start),
                 ("codex_resume", {"target": "example", "instructions": "测试"}, start),
                 ("codex_parallel", {"workdir": str(self.home)}, parallel),
             ):
                 server._execute_tool(1, name, {**arguments, "reasoning_effort": "ultra"})
                 self.assertEqual(handler.call_args.kwargs["reasoning_effort"], "ultra")
+                if name == "codex_execute":
+                    self.assertIs(start.call_args.kwargs["audit_only"], True)
+                    self.assertEqual(start.call_args.kwargs["sandbox"], "danger-full-access")
+
+    def test_dead_loopback_proxy(self):
+        engine = load_engine()
+        for url, host, port in (
+            ("http://127.0.0.1:8080", "127.0.0.1", 8080),
+            ("https://localhost", "localhost", 443),
+            ("socks5h://[::1]:1080", "::1", 1080),
+        ):
+            with self.subTest(url=url), patch.object(engine, "_proxy_listens", return_value=False) as listens:
+                self.assertTrue(engine._dead_loopback_proxy(url))
+                listens.assert_called_once_with(host, port)
+                listens.return_value = True
+                self.assertFalse(engine._dead_loopback_proxy(url))
+        with patch.object(engine, "_proxy_listens") as listens:
+            for url in ("http://proxy.example:8080", "http://192.0.2.1:8080", "http://localhost:bad"):
+                self.assertFalse(engine._dead_loopback_proxy(url))
+            listens.assert_not_called()
+
+    def test_proxy_cleanup_without_gsettings(self):
+        engine = load_engine()
+        proxy = "http://127.0.0.1:8080"
+        env = {
+            "HTTP_PROXY": proxy, "https_proxy": proxy, "ALL_PROXY": proxy,
+            "NO_PROXY": "localhost", "no_proxy": "localhost", "PATH": "keep",
+        }
+        with (
+            patch.object(subprocess, "run", side_effect=FileNotFoundError),
+            patch.object(engine, "_proxy_listens", return_value=False) as listens,
+        ):
+            engine._sync_gnome_proxy(env)
+            listens.assert_called_once_with("127.0.0.1", 8080)
+            self.assertEqual(env, {"PATH": "keep"})
+            env["HTTP_PROXY"] = "http://proxy.example:8080"
+            engine._sync_gnome_proxy(env)
+            self.assertEqual(env["HTTP_PROXY"], "http://proxy.example:8080")
+
+    def test_linux_child_syncs_gnome_proxy(self):
+        engine = load_engine()
+        settings = (
+            "org.gnome.system.proxy mode 'manual'\n"
+            "org.gnome.system.proxy.http host '127.0.0.1'\n"
+            "org.gnome.system.proxy.http port 3128\n"
+        )
+        inherited = {
+            "HTTP_PROXY": "http://old.example:8080", "NO_PROXY": "*,intranet", "no_proxy": "intranet,dev",
+        }
+        with (
+            patch.object(sys, "platform", "linux"),
+            patch.dict(os.environ, inherited),
+            patch.object(subprocess, "run", return_value=SimpleNamespace(stdout=settings)) as gsettings,
+            patch.object(engine, "_proxy_listens", return_value=True) as listens,
+        ):
+            child = engine.build_child_env()
+            self.assertEqual(os.environ["HTTP_PROXY"], inherited["HTTP_PROXY"])
+            self.assertEqual(gsettings.call_args.args[0], ["gsettings", "list-recursively", "org.gnome.system.proxy"])
+            listens.assert_called_once_with("127.0.0.1", 3128)
+            for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
+                        "SYS_PROXY_URL"):
+                self.assertEqual(child[key], "http://127.0.0.1:3128")
+            self.assertEqual(child["SYS_PROXY_MANAGED"], "1")
+            self.assertEqual(child["NO_PROXY"], child["no_proxy"])
+            self.assertEqual(child["NO_PROXY"].split(","), [
+                "localhost", "127.0.0.1", "::1", ".local", "10.0.0.0/8", "172.16.0.0/12",
+                "192.168.0.0/16", "intranet", "dev",
+            ])
+            gsettings.return_value.stdout = "org.gnome.system.proxy mode 'none'\n"
+            engine._sync_gnome_proxy(child)
+            self.assertNotIn("HTTP_PROXY", child)
+            self.assertNotIn("SYS_PROXY_MANAGED", child)
+            self.assertNotIn("SYS_PROXY_URL", child)
 
     def test_web_read_only_api_and_live_updates(self):
         folder = self.home / "sample"
@@ -290,8 +381,10 @@ class ReleaseTests(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
+                opener = build_opener(ProxyHandler({}))
+
                 def get(path):
-                    with urlopen(server.url + path, timeout=5) as response:
+                    with opener.open(server.url + path, timeout=5) as response:
                         self.assertEqual(response.headers["Cache-Control"], "no-store")
                         return response.read()
 
@@ -361,10 +454,67 @@ class ReleaseTests(unittest.TestCase):
             process.wait(timeout=10)
             self.assertTrue(stale_pid(process.pid))
 
+    def test_execution_prompt_modes(self):
+        build = runpy.run_path(str(ROOT / "plugin/bin/codex_engine.py"))["build_execution_prompt"]
+        brief = dict(title="奖励设计", goal="核对得分", steps=["追踪奖励计算"], constraints=["保持接口兼容"])
+        coding = build(**brief)
+        self.assertTrue(coding.startswith("# Execution Spec: 奖励设计\n"))
+        for guardrail in ("BLOCKING DESIGN RISK", "Fail fast", "NaN/Inf", "silent fallbacks",
+                          "Omit unrelated experiments"):
+            self.assertIn(guardrail, coding)
+        self.assertEqual(build(**brief, sandbox="danger-full-access"), coding)
+
+        audit = build(**brief, sandbox="read-only")
+        self.assertEqual(build(**brief, audit_only=True, sandbox="danger-full-access"), audit)
+        self.assertTrue(audit.startswith("# Design & Risk Audit Spec: 奖励设计\n"))
+        for requirement in ("Do not modify any repository files", "or run any command that writes",
+                            "PASS or BLOCK", "minimum correction", "追踪奖励计算", "保持接口兼容"):
+            self.assertIn(requirement, audit)
+        self.assertNotIn("Changes Made", audit)
+
+    def test_plain_prompt_passthrough_and_explicit_audit(self):
+        build = runpy.run_path(str(ROOT / "plugin/bin/codex_engine.py"))["build_execution_prompt"]
+        raw = "\n  复核结论\n\n  保留缩进  \n"
+        self.assertEqual(build(prompt=raw), raw.strip())
+        self.assertEqual(build(title="续单", prompt=raw, sandbox="danger-full-access"), raw.strip())
+        for options in ({"sandbox": "read-only"}, {"sandbox": "danger-full-access", "audit_only": True}):
+            with self.subTest(options=options):
+                audit = build(prompt=raw, **options)
+                self.assertTrue(audit.startswith("# Design & Risk Audit Spec:"))
+                self.assertIn(raw.strip(), audit)
+
+    def test_dispatch_persists_and_sends_audit_prompt(self):
+        engine = runpy.run_path(str(ROOT / "plugin/bin/codex_engine.py"))
+        dispatcher_type = engine["CodexDispatcher"]
+        echo_prompt = (
+            "import json, sys\n"
+            "print(json.dumps({'type': 'item.completed', 'item': "
+            "{'type': 'agent_message', 'text': sys.stdin.read()}}))"
+        )
+        with patch.dict(dispatcher_type.start_exec.__globals__, {
+            "RUNS_DIR": self.home / "runs",
+            "resolve_codex_bin": lambda: PYTHON,
+            "codex_command": lambda *args: [PYTHON, "-X", "utf8", "-c", echo_prompt],
+        }):
+            dispatcher = dispatcher_type()
+            for sandbox, options in (("read-only", {}), ("danger-full-access", {"audit_only": True})):
+                with self.subTest(sandbox=sandbox):
+                    handle = dispatcher.start_exec(
+                        workdir=str(self.home), sandbox=sandbox, goal="核对方案", reasoning_effort="persistent", **options,
+                    )
+                    result = dispatcher.wait_for_task(handle.task_id, wait_seconds=10)
+                    self.assertEqual(result["status"], "completed")
+                    prompt = (handle.run_dir / "prompt.md").read_text(encoding="utf-8")
+                    self.assertTrue(prompt.startswith("# Design & Risk Audit Spec:"))
+                    self.assertIn("核对方案", prompt)
+                    self.assertEqual(result["final_message"], prompt.strip())
+                    spec = json.loads((handle.run_dir / "spec.json").read_text(encoding="utf-8"))
+                    cmd = spec["command"]
+                    self.assertEqual(cmd[cmd.index("-s") + 1], sandbox)
+                    self.assertEqual(cmd[cmd.index("-c") + 1], 'model_reasoning_effort="persistent"')
+
     def test_dispatch_records_unicode_and_cancels_active_process(self):
-        spec = importlib.util.spec_from_file_location("release_engine", ROOT / "plugin/bin/codex_engine.py")
-        engine = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(engine)
+        engine = load_engine()
         fake = self.home / "fake_codex.py"
         fake.write_text(
             "import json, sys, time\n"

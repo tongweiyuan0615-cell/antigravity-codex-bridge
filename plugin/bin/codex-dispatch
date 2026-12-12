@@ -107,6 +107,7 @@ def cmd_exec(args: argparse.Namespace) -> int:
         acceptance_criteria=list(acceptance) if isinstance(acceptance, list) else None,
         constraints=list(constraints) if isinstance(constraints, list) else None,
         sandbox=sandbox,
+        audit_only=args.audit_only or spec.get("audit_only", False),
         isolate_worktree=isolate_wt,
         add_dirs=list(add_dirs) if isinstance(add_dirs, list) else None,
         model=model,
@@ -254,6 +255,8 @@ def build_parser() -> argparse.ArgumentParser:
     pe.add_argument("--accept", action="append", help="Acceptance criterion (repeatable).")
     pe.add_argument("--constraint", action="append", help="Guardrail/constraint (repeatable).")
     pe.add_argument("-s", "--sandbox", default="", choices=["", "read-only", "workspace-write", "danger-full-access"])
+    pe.add_argument("--audit", dest="audit_only", action="store_true",
+                    help="Request a read-only design audit using the selected sandbox.")
     pe.add_argument("--worktree", action="store_true", help="Run in an isolated Git worktree.")
     pe.add_argument("--add-dir", action="append", help="Additional writable directory.")
     pe.add_argument("-m", "--model", default="", help="Optional Codex model override.")

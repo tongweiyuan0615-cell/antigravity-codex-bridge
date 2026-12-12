@@ -1,4 +1,4 @@
-# Antigravity + Codex 协作桥
+# Antigravity + Codex 协作桥 v1.1.0
 
 Antigravity 拆需求、写任务单、验收改动。Codex CLI 负责改代码和跑测试。实时监工看板把交接过程放在一个窗口里，随时能看到派了什么活、正在做什么、最后交了什么。
 
@@ -24,7 +24,7 @@ flowchart LR
 
 Windows 若没有 `py`，可用已加入 PATH 的 `python`。安装器按当前 Python 和插件的位置生成 MCP 配置，并检查 MCP 握手、工具列表和 Codex CLI 版本。安装后重启 Antigravity，启用 **Codex Planner & Executor**。若宿主需要手动添加 MCP 服务，可在其 MCP 设置里合并安装器在 `~/.gemini/config/plugins/codex-executor/mcp_config.json` 生成的 `codex-executor` 条目。
 
-- 加 `--with-desktop-shortcut` 可创建打开网页版的桌面启动文件。
+- 加 `--with-desktop-shortcut` 可创建看板快捷方式。Linux 上若 Python 能加载 GTK 4，快捷方式会打开原生窗口，否则打开网页版。
 - 加 `--target-home <目录>` 可安装到其他用户目录或临时目录。卸载时使用同一个目录。
 - 安装会备份已有的同名旧插件。卸载会恢复该备份，并保留派单记录和工作树。
 
@@ -36,12 +36,18 @@ Windows 若没有 `py`，可用已加入 PATH 的 `python`。安装器按当前 
 
 规划师在新对话首次派单前调用 `codex_list_models`，从本机 Codex 模型缓存查看可选模型及其支持的推理档位。命令行可用 `codex-dispatch models` 查看清单，或用 `codex-dispatch models --json` 获取 JSON 数组。缓存位于 `$CODEX_HOME/models_cache.json`，默认路径为 `~/.codex/models_cache.json`，内容随本机 Codex 刷新。
 
-常规开发用主力编码模型和 `medium` / `high`，核心架构、科研算法、疑难排错和返工用当前最强的适配模型和 `high` / `xhigh`，仅极简单的文案或小改用轻量档。选型以质量为先，充分利用订阅额度。清单为空时可省略选型参数，沿用 Codex 配置。
+每次派单、续单或并行拆单前，规划师结合任务的真实难度、风险、上下文和模型特点自主动态选型，不套固定分档表。仅在所选模型支持时使用 `persistent`。清单为空时可省略选型参数，沿用 Codex 配置。
 
 MCP 派单、续单和并行都接受 `model` 与 `reasoning_effort`。命令行的 `exec` / `resume` / `parallel` 都接受 `--model` 与 `--reasoning-effort`。并行指令里的模型和档位用于整批任务，单个子任务可以覆盖。
 
 ~~~sh
 codex-dispatch exec --goal "把保存按钮的文案改得更清楚" --reasoning-effort low
+~~~
+
+复杂方案可先做只读预审，让 Codex 对照代码给出 `PASS` 或 `BLOCK`，并说明阻断问题的证据和最小修正。用 `codex_execute` 时传 `sandbox="read-only"`，命令行用 `-s read-only`，两者都会自动启用预审提示词。也可用 `audit_only=true` 或 `--audit` 显式启用提示词，这两个选项本身不会改变沙箱权限。
+
+~~~sh
+codex-dispatch exec -s read-only --audit --goal "评估将登录重试移到网关后是否会重复提交请求"
 ~~~
 
 ## 打开实时监工
@@ -65,6 +71,7 @@ Windows 用 `py -3 monitor/src/web_monitor.py`。浏览器会打开 [本机看�
 
 - **看板没有任务**　先完成一次派单。默认记录目录是 `~/.gemini/antigravity/plugin_data/codex-executor/runs/`。如果用过 `--target-home`，请用安装器打印的看板命令或指定对应的日志目录。
 - **找不到 Codex**　先在终端运行 `codex --version`。也可给启动 Antigravity 的环境设置 `CODEX_BIN`，值为 Codex 可执行文件的绝对路径。
+- **Linux 代理**　启动子进程时，插件通过 `gsettings` 读取 GNOME 手动代理。代理端口可连接时会同步代理并合并本地绕过列表。若没有可用配置，且继承的 `HTTP_PROXY` 指向失效的回环端口，插件会清除子进程的代理变量。父进程环境保持不变。
 - **Windows 怎么停止任务**　在发起任务的 Antigravity 会话里取消。Windows 的 `codex.cmd` 由命令解释器启动，若需要可靠取消，优先配置原生 `codex.exe`。
 - **哪些数据会被看到**　看板只在 IPv4 回环地址提供只读页面。能够访问该本机端口的进程可以读取任务、命令输出和报告。请保管好日志，避免在任务单中写入密钥，并留意 Codex 本身的服务与数据设置。默认派单使用 `workspace-write` 沙箱。
 
@@ -78,6 +85,10 @@ Antigravity plans and reviews. Codex CLI implements the task and runs tests. The
 4. Run the installer with `--uninstall` to remove it. Task records and worktrees are kept.
 
 The web dashboard and installer use the Python standard library. The optional Linux desktop window uses the system’s GTK 4 and PyGObject.
+
+Before the first dispatch, call `codex_list_models` or run `codex-dispatch models` to see the locally cached models and reasoning levels. Choose the model and effort for each task based on its complexity and risk. Use `persistent` only if the model lists it.
+
+For a read-only design review, set `sandbox="read-only"` on `codex_execute` or run `codex-dispatch exec -s read-only --audit --goal "Review the retry design"`. The read-only sandbox selects the audit prompt automatically. The explicit `audit_only=true` and `--audit` options change only the prompt and leave sandbox permissions unchanged.
 
 ## 验证与许可 · Verification and license
 

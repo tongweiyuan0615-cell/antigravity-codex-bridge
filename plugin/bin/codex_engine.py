@@ -5,17 +5,20 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from typing import Any
+from urllib.parse import urlsplit
 import uuid
 
 
@@ -24,7 +27,7 @@ PLUGIN_DATA_DIR = Path(os.environ.get("ANTIGRAVITY_CODEX_DATA_DIR") or (
 ))
 RUNS_DIR = PLUGIN_DATA_DIR / "runs"
 WORKTREES_DIR = PLUGIN_DATA_DIR / "worktrees"
-REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
+REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 USAGE_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens")
 
 
@@ -127,12 +130,102 @@ def _new_task_id(title: str = "") -> str:
     return f"{stamp}-{slug}-{short}"
 
 
-def build_child_env() -> dict[str, str]:
-    """Ensure ~/.local/bin and standard tool directories are on PATH for Codex."""
-    env = os.environ.copy()
-    current = env.get("PATH", "").split(os.pathsep)
+_PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+_BYPASS = ("localhost", "127.0.0.1", "::1", ".local", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+
+
+def _proxy_listens(host: str, port: int) -> bool:
+    # create_connection's timeout is per address and excludes DNS resolution.
+    connected = False
+
+    def probe() -> None:
+        nonlocal connected
+        try:
+            with socket.create_connection((host, port), timeout=0.15):
+                connected = True
+        except OSError:
+            pass
+
+    worker = threading.Thread(target=probe, daemon=True)
+    worker.start()
+    worker.join(0.15)
+    return connected
+
+
+def _dead_loopback_proxy(url: str) -> bool:
+    try:
+        endpoint = urlsplit(url)
+        host = endpoint.hostname
+        if not host:
+            return False
+        port = endpoint.port
+        if port is None:
+            port = {"http": 80, "https": 443}.get(endpoint.scheme)
+        if not port:
+            return False
+        if host.rstrip(".") != "localhost" and not ipaddress.ip_address(host).is_loopback:
+            return False
+    except ValueError:
+        return False
+    return not _proxy_listens(host, port)
+
+
+def _sync_gnome_proxy(env: dict[str, str]) -> None:
+    schema = "org.gnome.system.proxy"
+    fields = {}
+    try:
+        settings = subprocess.run(
+            ["gsettings", "list-recursively", schema], env=env, capture_output=True,
+            text=True, encoding="utf-8", timeout=0.2, check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        settings = ""
+    for line in settings.splitlines():
+        parts = line.split(maxsplit=2)
+        if len(parts) == 3:
+            section, key, value = parts
+            fields[(section, key)] = value.strip("'")
+
+    mode = fields.get((schema, "mode"))
+    if mode == "manual":
+        for protocol in ("http", "https", "socks"):
+            section = f"{schema}.{protocol}"
+            host = fields.get((section, "host"), "").removeprefix("[").removesuffix("]")
+            raw_port = fields.get((section, "port"), "")
+            if not re.fullmatch(r"[\w.:%-]+", host) or not re.fullmatch(r"[0-9]{1,5}", raw_port):
+                continue
+            port = int(raw_port)
+            if not 0 < port <= 65535:
+                continue
+            if not _proxy_listens(host, port):
+                break
+            scheme = "socks5h" if protocol == "socks" else "http"
+            authority = f"[{host}]" if ":" in host else host
+            url = f"{scheme}://{authority}:{port}"
+            entries = (env.get("NO_PROXY", "") + "," + env.get("no_proxy", "")).split(",")
+            extras = (entry.strip() for entry in entries if entry.strip() and "*" not in entry)
+            bypass = ",".join(dict.fromkeys((*_BYPASS, *extras)))
+            env.update(dict.fromkeys(_PROXY_VARS, url))
+            env.update(NO_PROXY=bypass, no_proxy=bypass, SYS_PROXY_MANAGED="1", SYS_PROXY_URL=url)
+            return
+
+    if (mode and env.get("SYS_PROXY_MANAGED") == "1") or _dead_loopback_proxy(env.get("HTTP_PROXY", "")):
+        for name in (*_PROXY_VARS, "NO_PROXY", "no_proxy", "SYS_PROXY_MANAGED", "SYS_PROXY_URL"):
+            env.pop(name, None)
+
+
+def _child_path() -> str:
+    current = os.environ.get("PATH", "").split(os.pathsep)
     paths = dict.fromkeys(path for path in current + codex_bin_dirs() if path)
-    env["PATH"] = os.pathsep.join(paths)
+    return os.pathsep.join(paths)
+
+
+def build_child_env() -> dict[str, str]:
+    """Set the Codex search path and refresh the Linux child's proxy at launch."""
+    env = os.environ.copy()
+    env["PATH"] = _child_path()
+    if sys.platform.startswith("linux"):
+        _sync_gnome_proxy(env)
     return env
 
 
@@ -145,7 +238,7 @@ def resolve_codex_bin() -> str:
             return str(path)
 
     names = ("codex.exe", "codex.cmd") if os.name == "nt" else ("codex",)
-    search_path = build_child_env()["PATH"]
+    search_path = _child_path()
     for name in names:
         for directory in search_path.split(os.pathsep):
             candidate = Path(directory) / name
@@ -187,20 +280,38 @@ def build_execution_prompt(
     target_files: list[str] | None = None,
     acceptance_criteria: list[str] | None = None,
     constraints: list[str] | None = None,
+    sandbox: str = "workspace-write",
+    audit_only: bool = False,
 ) -> str:
     """Compose a structured engineering brief for Codex from Planner inputs."""
-    if prompt and not any([goal, context, steps, target_files, acceptance_criteria, constraints]):
+    audit = audit_only or sandbox == "read-only"
+    if not audit and prompt and not any([goal, context, steps, target_files, acceptance_criteria, constraints]):
         return prompt.strip()
 
-    sections: list[str] = []
-    heading = title.strip() or "Implementation Task"
-    sections.append(f"# Execution Spec: {heading}")
-    sections.append(
-        "You are operating as the **Code Executor** paired with an **Architect/Planner**.\n"
-        "Execute the specification below directly and thoroughly. Do NOT pause to ask interactive "
-        "questions; resolve minor implementation details idiomatically within the stated constraints, "
-        "run verification checks before finishing, and report concrete outcomes."
-    )
+    if audit:
+        sections = [
+            f"# Design & Risk Audit Spec: {title.strip() or 'Design Review'}",
+            "Perform a read-only design audit against the actual repository code. Do not modify any "
+            "repository files or run any command that writes data. Treat the steps and checks below "
+            "as proposals to review. Trace the affected code paths and report only flaws that would "
+            "invalidate the design or its conclusions, such as architectural coupling that prevents "
+            "the proposed change, invalid mathematical or physical assumptions, data leakage, "
+            "reward gaming, or tests that would pass even if the implementation were wrong. "
+            "Skip style critiques and unrelated experiments.",
+        ]
+    else:
+        sections = [
+            f"# Execution Spec: {title.strip() or 'Implementation Task'}",
+            "You are the **Code Executor** paired with an **Architect/Planner**. Before editing, "
+            "check the plan against the actual code. If you find a fundamental design flaw "
+            "(e.g., incompatible component dependencies, invalid math, reward gaming, or a test "
+            "that proves its own premise), stop before implementing it. Start your report with "
+            "BLOCKING DESIGN RISK, cite the evidence, and give the smallest viable correction. "
+            "Otherwise resolve minor details independently, implement the spec, and verify it.\n"
+            "Fail fast in experiment and training code. Raise an error for missing required "
+            "configuration, dimension or unit mismatches, and non-finite values (NaN/Inf). "
+            "Never hide them with silent fallbacks or defaults.",
+        ]
 
     if goal.strip():
         sections.append(f"## Goal\n{goal.strip()}")
@@ -227,13 +338,18 @@ def build_execution_prompt(
         if items:
             sections.append(f"## Acceptance Criteria & Verification\n{items}")
 
-    sections.append(
-        "## Required Final Summary\n"
-        "Conclude with a concise markdown summary covering:\n"
-        "1. **Changes Made**: Files created/modified and key implementation decisions.\n"
-        "2. **Verification**: Exact test/build/check commands executed and their pass/fail output.\n"
-        "3. **Follow-ups / Risks**: Any remaining blockers, assumptions, or edge cases."
-    )
+    if audit:
+        sections.append(
+            "## Audit Verdict\nGive a concise PASS or BLOCK verdict. For each blocking flaw, "
+            "cite the file and code path, explain how it fails, and give the minimum correction."
+        )
+    else:
+        sections.append(
+            "## Required Final Summary\nFor completed work, summarize **Changes Made** and "
+            "**Verification**, including the exact commands and their results. Under "
+            "**Follow-ups / Risks**, report only remaining risks that affect correctness or "
+            "the conclusion. Omit unrelated experiments."
+        )
     return "\n\n".join(sections) + "\n"
 
 
@@ -477,6 +593,7 @@ class CodexDispatcher:
         acceptance_criteria: list[str] | None = None,
         constraints: list[str] | None = None,
         sandbox: str = "workspace-write",
+        audit_only: bool = False,
         isolate_worktree: bool = False,
         add_dirs: list[str] | None = None,
         model: str = "",
@@ -514,6 +631,10 @@ class CodexDispatcher:
             rendered_prompt = prompt.strip() or goal.strip()
             if not rendered_prompt:
                 raise ValueError("Follow-up instructions are required when resuming a Codex session.")
+            if audit_only:
+                rendered_prompt = build_execution_prompt(
+                    title=title, prompt=rendered_prompt, sandbox=sandbox, audit_only=True,
+                )
         else:
             rendered_prompt = build_execution_prompt(
                 title=title,
@@ -524,6 +645,8 @@ class CodexDispatcher:
                 target_files=target_files,
                 acceptance_criteria=acceptance_criteria,
                 constraints=constraints,
+                sandbox=sandbox,
+                audit_only=audit_only,
             )
 
         (run_dir / "prompt.md").write_text(rendered_prompt, encoding="utf-8")
@@ -578,6 +701,7 @@ class CodexDispatcher:
             "workdir": abs_workdir,
             "effective_workdir": effective_workdir,
             "sandbox": sandbox,
+            "audit_only": audit_only,
             "model": model.strip() or None,
             "reasoning_effort": reasoning_effort or None,
             "usage": dict.fromkeys(USAGE_KEYS, 0),

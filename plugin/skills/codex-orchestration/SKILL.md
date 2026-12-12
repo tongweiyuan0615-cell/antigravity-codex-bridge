@@ -22,6 +22,12 @@ Because Codex runs non-interactively (`-a never`), ambiguity in your spec wastes
 - **`constraints`**: What *not* to touch (e.g., public API compatibility, forbidden dependencies, formatting rules).
 - **`acceptance_criteria`**: Exact commands Codex must execute and pass (e.g., `pytest -q tests/test_auth.py`, `npm run typecheck`).
 
+### 复杂设计与科研方案的只读预审
+
+对新算法、奖励或损失函数、物理假设、核心重构和长实验设计，先用高推理档位派 `codex_execute`，传 `sandbox="read-only"`。在 `constraints` 中写明“对照真实代码，只报能推翻方案或结论的硬伤，给出证据和最小修正；跳过风格意见和支线补实验”。若外层已隔离的 Linux 宿主遇到嵌套 `bwrap` 的 `RTM_NEWADDR: Operation not permitted`，传 `sandbox="danger-full-access"` 和 `audit_only=true`（CLI 用 `exec -s danger-full-access --audit`）。此时禁写由提示词约束。
+
+核对并修正硬伤后再发编码单。实验代码的 `constraints` 可写“必填配置缺失、维度或单位不匹配、出现 NaN/Inf 时立即报错退出，禁止静默兜底；回执只报影响正确性或结论的风险”。
+
 ## 2. Iterative Review & Rework (`codex_resume`)
 
 1. After `codex_execute` finishes, inspect both the report's `Git Workspace Snapshot` and the actual diff (`git -C <workdir> diff` or `read_file`).
