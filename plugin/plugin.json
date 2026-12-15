@@ -1,7 +1,7 @@
 {
   "name": "codex-executor",
   "displayName": "Codex Planner & Executor",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "我负责规划与验收、Codex 负责执行：由 Antigravity 拆解架构与验收代码，自动调度本地 OpenAI Codex CLI 编码、跑测与多分支并行开发。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

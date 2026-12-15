@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from monitor.src.run_reader import (
     RunsRepository, get_today_usage_summary, read_codex_quota, stale_pid, summarize_command_plain_zh,
+    summarize_prompt, task_configuration,
 )
 
 try:
@@ -172,6 +173,28 @@ class RepositoryTests(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assertEqual(summarize_command_plain_zh(command), expected)
+
+    def test_persistent_task_configuration(self):
+        self.write("result.json", {"model": "example-model", "reasoning_effort": "persistent"})
+        task, = self.repository.list_tasks()
+        self.assertEqual(task_configuration(task), "example-model · 持久")
+
+    def test_prompt_summary_prioritizes_design_intent_after_goal(self):
+        prompt = (
+            "## Detailed Instructions\n检查重试。\n## Goal\n减少请求。\n"
+            "## Implementation Steps\n运行测试。\n## Core Design Intent\n统一入口。\n"
+            "## Audit Verdict\n输出结论。"
+        )
+        self.assertEqual(summarize_prompt(prompt, "标题"), "减少请求。 统一入口。 检查重试。 运行测试。")
+
+    def test_prompt_summary_skips_spec_boilerplate_in_fallback(self):
+        for title, closing in (
+            ("Execution Spec", "Required Final Summary"), ("Design & Risk Audit Spec", "Audit Verdict"),
+        ):
+            with self.subTest(title=title):
+                prompt = f"# {title}: 标题\n\n角色说明\n\n## Context\n检查并发预算。\n\n## {closing}\n格式要求"
+                self.assertEqual(summarize_prompt(prompt, "标题"), "检查并发预算。")
+        self.assertEqual(summarize_prompt("普通指令", "标题"), "普通指令")
 
     def test_usage_fallback_snapshot_and_summary(self):
         (self.folder / "prompt.md").write_text(

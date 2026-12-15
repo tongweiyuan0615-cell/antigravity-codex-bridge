@@ -1,4 +1,4 @@
-# Antigravity + Codex 协作桥 v1.2.0
+# Antigravity + Codex 协作桥 v1.2.1
 
 Antigravity 拆需求、写任务单、验收改动。Codex CLI 负责改代码和跑测试。实时监工看板把交接过程放在一个窗口里，随时能看到派了什么活、正在做什么、最后交了什么。
 
@@ -31,6 +31,8 @@ Windows 若没有 `py`，可用已加入 PATH 的 `python`。安装器按当前 
 ## 派第一单
 
 打开要改的项目，在 Antigravity 说「请先列出修复方案和验收标准，等我确认后交给 Codex 实现」。Antigravity 可以通过 `codex_execute` 派单、用 `codex_task_status` 查看进度、用 `codex_resume` 把验收反馈送回原会话，或用 `codex_parallel` 分发并行任务。
+
+MCP 派单、续单和并行批次默认等待 120 秒，查询状态默认等待 30 秒。单次调用最多等待 150 秒，为宿主的 180 秒超时留出余量。收到 `RUNNING` 时任务仍在后台执行，用返回的 `task_id` 调用 `codex_task_status` 续等，无需重新派单。命令行不受此上限限制，例如 `codex-dispatch exec --wait 600 --goal "检查测试结果"`。
 
 Gemini 用 `design_intent` 说明为什么能化简、哪些性质必须保留。Codex 对照代码核验假设，遇到阻断问题给出证据。若核心思路成立，优先给出解耦或补齐边界校验的最小改法。交付前，Gemini 检查多余分支、无用兼容层和吞错逻辑，打回原会话精简并复测。
 

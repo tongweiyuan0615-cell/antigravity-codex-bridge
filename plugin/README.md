@@ -1,4 +1,4 @@
-# Codex Planner & Executor v1.2.0 (`codex-executor`)
+# Codex Planner & Executor v1.2.1 (`codex-executor`)
 
 **Antigravity 负责架构规划与代码验收，OpenAI Codex 负责落地编码与跑测。**
 
@@ -32,6 +32,7 @@
   - `codex_resume`：基于 `task_id` 或 `codex_thread_id` 继续会话/打回修改
   - `codex_parallel` 并发调度。子任务继承批次的 `design_intent`（命令行 `parallel --intent`），也可单独覆盖。
   - `codex_task_status`：查看历史任务、等待长耗时后台任务、取消任务或清理 worktree
+  - `wait_seconds`：派单、续单和并行批次默认等待 120 秒，查询状态默认等待 30 秒，单次 MCP 调用最多等待 150 秒。未完成的任务返回 `RUNNING`，用 `task_id` 调用 `codex_task_status` 续等或传 `cancel=true` 取消。
 - **命令行工具 (`codex-dispatch`)**：运行仓库根目录的安装器后，用户目录下的 `.local/bin` 会有启动器（Windows 为 `codex-dispatch.cmd`）。你也可以从终端直接调度：
   ```bash
   codex-dispatch doctor

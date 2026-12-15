@@ -17,6 +17,7 @@ NO_QUOTA = "暂无额度记录（执行一次 Codex 后自动显示）"
 LOW_QUOTA_PERCENT = 20
 EFFORT_LABELS = {
     "low": "低", "medium": "中", "high": "高", "xhigh": "超高", "max": "极高", "ultra": "极限",
+    "persistent": "持久",
 }
 COMMAND_ACTIONS = (
     (r"git\s+commit\b", "💾 保存代码提交"),
@@ -47,11 +48,13 @@ def summarize_command_plain_zh(command: str) -> str:
 def summarize_prompt(prompt, fallback):
     sections = re.split(r"(?m)^## +(.+)$", prompt)
     brief = dict(zip(sections[1::2], sections[2::2]))
-    preferred = [brief[name] for name in ("Goal", "Detailed Instructions", "Implementation Steps")
-                 if name in brief]
+    priorities = ("Goal", "Core Design Intent", "Detailed Instructions", "Implementation Steps")
+    preferred = [brief[name] for name in priorities if name in brief]
     if not preferred:
-        preferred = [sections[0]] if not sections[0].startswith("# Execution Spec:") else []
-        preferred += [body for name, body in brief.items() if name != "Required Final Summary"]
+        if not sections[0].startswith(("# Execution Spec:", "# Design & Risk Audit Spec:")):
+            preferred.append(sections[0])
+        preferred.extend(body for name, body in brief.items()
+                         if name not in ("Required Final Summary", "Audit Verdict"))
     summary = " ".join(" ".join(preferred).split()) or fallback
     return summary[:360] + ("…" if len(summary) > 360 else "")
 

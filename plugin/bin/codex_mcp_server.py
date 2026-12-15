@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 from pathlib import Path
 import sys
 import threading
@@ -26,6 +27,15 @@ from codex_engine import (  # noqa: E402
 )
 
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
+DEFAULT_MCP_WAIT_SECONDS = 120
+MAX_MCP_WAIT_SECONDS = 150.0
+
+
+def _mcp_wait_seconds(args: dict[str, Any], minimum: float, default: int = DEFAULT_MCP_WAIT_SECONDS) -> float:
+    seconds = float(args.get("wait_seconds", default))
+    if not math.isfinite(seconds):
+        raise ValueError("wait_seconds must be finite.")
+    return max(minimum, min(seconds, MAX_MCP_WAIT_SECONDS))
 
 
 def plugin_version() -> str:
@@ -34,7 +44,7 @@ def plugin_version() -> str:
     except (OSError, ValueError):
         manifest = None
     version = manifest.get("version") if isinstance(manifest, dict) else None
-    return version.strip() if isinstance(version, str) and version.strip() else "1.2.0"
+    return version.strip() if isinstance(version, str) and version.strip() else "1.2.1"
 
 
 DESIGN_INTENT_SCHEMA = {
@@ -46,6 +56,16 @@ REASONING_EFFORT_SCHEMA = {
     "type": "string",
     "enum": list(REASONING_EFFORTS),
     "description": "Optional reasoning effort override. Omit to use configured defaults.",
+}
+
+WAIT_SECONDS_SCHEMA = {
+    "type": "number",
+    "default": DEFAULT_MCP_WAIT_SECONDS,
+    "description": (
+        f"Seconds to wait per MCP call (maximum {MAX_MCP_WAIT_SECONDS:g} seconds, shared across a batch). "
+        "Unfinished tasks continue in the background and return RUNNING with a task_id. "
+        "Use codex_task_status to wait further."
+    ),
 }
 
 TOOLS_SCHEMA: list[dict[str, Any]] = [
@@ -128,11 +148,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "default": False,
                     "description": "Enable live web search inside Codex if external docs are needed.",
                 },
-                "wait_seconds": {
-                    "type": "number",
-                    "default": 180,
-                    "description": "Seconds to wait before returning a background running task_id (10-600).",
-                },
+                "wait_seconds": WAIT_SECONDS_SCHEMA,
             },
             "required": ["workdir", "goal"],
         },
@@ -173,11 +189,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional model override.",
                 },
-                "wait_seconds": {
-                    "type": "number",
-                    "default": 180,
-                    "description": "Seconds to wait synchronously before backgrounding.",
-                },
+                "wait_seconds": WAIT_SECONDS_SCHEMA,
             },
             "required": ["target", "instructions"],
         },
@@ -242,11 +254,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional Codex model override.",
                 },
-                "wait_seconds": {
-                    "type": "number",
-                    "default": 240,
-                    "description": "Total seconds to wait for the parallel batch.",
-                },
+                "wait_seconds": WAIT_SECONDS_SCHEMA,
             },
             "required": ["workdir", "tasks"],
         },
@@ -265,9 +273,8 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "description": "Task ID to inspect/wait/cancel. Omit to list recent tasks.",
                 },
                 "wait_seconds": {
-                    "type": "number",
+                    **WAIT_SECONDS_SCHEMA,
                     "default": 30,
-                    "description": "Seconds to wait if the specified task is still running.",
                 },
                 "cancel": {
                     "type": "boolean",
@@ -351,7 +358,7 @@ class CodexMCPServer:
 
     def _execute_tool(self, req_id: Any, name: str, args: dict[str, Any]) -> tuple[str, bool]:
         if name == "codex_execute":
-            wait_s = max(5.0, min(float(args.get("wait_seconds", 180)), 600.0))
+            wait_s = _mcp_wait_seconds(args, minimum=5.0)
             handle = self.dispatcher.start_exec(
                 workdir=str(args["workdir"]),
                 title=str(args.get("title", "")),
@@ -382,7 +389,7 @@ class CodexMCPServer:
             return format_task_report(res), is_err
 
         if name == "codex_resume":
-            wait_s = max(5.0, min(float(args.get("wait_seconds", 180)), 600.0))
+            wait_s = _mcp_wait_seconds(args, minimum=5.0)
             resolved = self.dispatcher.resolve_target(str(args["target"]))
             workdir = str(args.get("workdir") or resolved.get("workdir") or "")
             if not workdir:
@@ -413,7 +420,7 @@ class CodexMCPServer:
             return format_task_report(res), is_err
 
         if name == "codex_parallel":
-            wait_s = max(10.0, min(float(args.get("wait_seconds", 240)), 600.0))
+            wait_s = _mcp_wait_seconds(args, minimum=10.0)
             results = self.dispatcher.run_parallel(
                 workdir=str(args["workdir"]),
                 tasks=list(args.get("tasks") or []),
@@ -451,7 +458,7 @@ class CodexMCPServer:
             if args.get("cancel"):
                 res = self.dispatcher.cancel_task(task_id)
             else:
-                wait_s = max(0.1, min(float(args.get("wait_seconds", 30)), 600.0))
+                wait_s = _mcp_wait_seconds(args, minimum=0.1, default=30)
                 res = self.dispatcher.wait_for_task(task_id, wait_seconds=wait_s)
 
             if args.get("cleanup_worktree"):

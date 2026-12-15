@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, build_opener
 
@@ -159,13 +159,19 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(initialize["result"]["protocolVersion"], "2025-03-26")
         self.assertEqual(initialize["result"]["serverInfo"]["name"], "codex-executor")
         manifest = json.loads((ROOT / "plugin/plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "1.2.0")
+        self.assertEqual(manifest["version"], "1.2.1")
+        for readme in (ROOT / "README.md", ROOT / "plugin/README.md"):
+            self.assertIn(f"v{manifest['version']}", readme.read_text(encoding="utf-8").splitlines()[0])
         self.assertEqual(initialize["result"]["serverInfo"]["version"], manifest["version"])
         self.assertEqual(tools["id"], 2)
         self.assertEqual({tool["name"] for tool in tools["result"]["tools"]}, TOOLS)
         efforts = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
         for tool in tools["result"]["tools"]:
             properties = tool["inputSchema"]["properties"]
+            if tool["name"] != "codex_list_models":
+                wait = properties["wait_seconds"]
+                self.assertEqual(wait["default"], 30 if tool["name"] == "codex_task_status" else 120)
+                self.assertIn("150", wait["description"])
             if tool["name"] == "codex_execute":
                 self.assertEqual(properties["audit_only"]["type"], "boolean")
                 self.assertIs(properties["audit_only"]["default"], False)
@@ -192,8 +198,8 @@ class ReleaseTests(unittest.TestCase):
         with patch.dict(os.environ, {
             "PYTHONPATH": str(ROOT / "plugin/bin"), "ANTIGRAVITY_CODEX_DATA_DIR": str(self.home),
         }):
-            for content, expected in ((None, "1.2.0"), ('{"version":"9.8.7"}', "9.8.7"),
-                                      ("{", "1.2.0"), ('{"version":null}', "1.2.0")):
+            for content, expected in ((None, "1.2.1"), ('{"version":"9.8.7"}', "9.8.7"),
+                                      ("{", "1.2.1"), ('{"version":null}', "1.2.1")):
                 with self.subTest(content=content):
                     if content is not None:
                         (self.home / "plugin.json").write_text(content, encoding="utf-8")
@@ -291,7 +297,7 @@ class ReleaseTests(unittest.TestCase):
             patch.object(dispatcher_class, "resolve_target", return_value={
                 "workdir": str(self.home), "codex_thread_id": "example",
             }),
-            patch.object(dispatcher_class, "wait_for_task", return_value={"status": "completed"}),
+            patch.object(dispatcher_class, "wait_for_task", return_value={"status": "completed"}) as wait,
             patch("builtins.print"),
         ):
             server = mcp["CodexMCPServer"]()
@@ -305,7 +311,10 @@ class ReleaseTests(unittest.TestCase):
                 ("resume", ["example", "测试"], start),
                 ("parallel", ["--spec", str(batch)], parallel),
             ):
-                cli[f"cmd_{name}"](parser.parse_args([name, "--reasoning-effort", "max", *arguments]))
+                args = parser.parse_args([name, "--wait", "600", "--reasoning-effort", "max", *arguments])
+                cli[f"cmd_{name}"](args)
+                waiter = parallel if name == "parallel" else wait
+                self.assertEqual(waiter.call_args.kwargs["wait_seconds"], 600.0)
                 self.assertEqual(handler.call_args.kwargs["reasoning_effort"], "max")
                 if name == "exec":
                     self.assertIs(start.call_args.kwargs["audit_only"], True)
@@ -321,6 +330,72 @@ class ReleaseTests(unittest.TestCase):
                 if name == "codex_execute":
                     self.assertIs(start.call_args.kwargs["audit_only"], True)
                     self.assertEqual(start.call_args.kwargs["sandbox"], "danger-full-access")
+
+    def test_mcp_wait_defaults_and_cap(self):
+        mcp = runpy.run_path(str(ROOT / "plugin/bin/codex_mcp_server.py"))
+        server_type = mcp["CodexMCPServer"]
+        dispatcher = Mock(spec=mcp["CodexDispatcher"])
+        with patch.dict(server_type.__init__.__globals__, CodexDispatcher=lambda: dispatcher):
+            server = server_type()
+        self.addCleanup(server._pool.shutdown)
+        running = {"task_id": "sample", "status": "running"}
+        dispatcher.start_exec.return_value = SimpleNamespace(task_id="sample")
+        dispatcher.resolve_target.return_value = {"workdir": str(self.home), "codex_thread_id": "example"}
+        dispatcher.wait_for_task.return_value = running
+        dispatcher.run_parallel.return_value = [running]
+        for name, arguments, default in (
+            ("codex_execute", {"workdir": str(self.home), "goal": "测试"}, 120),
+            ("codex_resume", {"target": "example", "instructions": "继续"}, 120),
+            ("codex_parallel", {"workdir": str(self.home), "tasks": [{"goal": "测试"}]}, 120),
+            ("codex_task_status", {"task_id": "sample"}, 30),
+        ):
+            waiter = dispatcher.run_parallel if name == "codex_parallel" else dispatcher.wait_for_task
+            for seconds, expected in ((None, default), (45.5, 45.5), (300, 150.0), (600, 150.0)):
+                with self.subTest(tool=name, seconds=seconds):
+                    waiter.reset_mock()
+                    args = arguments if seconds is None else {**arguments, "wait_seconds": seconds}
+                    report, failed = server._execute_tool(1, name, args)
+                    waiter.assert_called_once()
+                    self.assertEqual(waiter.call_args.kwargs["wait_seconds"], expected)
+                    self.assertFalse(failed)
+                    self.assertIn("RUNNING", report)
+                    self.assertIn('task_id="sample"', report)
+                    self.assertEqual(server._inflight_tasks, {})
+        dispatcher.cancel_task.assert_not_called()
+        dispatcher.start_exec.reset_mock()
+        for invalid in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "wait_seconds"):
+                server._execute_tool(2, "codex_execute", {
+                    "workdir": str(self.home), "goal": "测试", "wait_seconds": invalid,
+                })
+        dispatcher.start_exec.assert_not_called()
+
+    def test_parallel_shares_wait_budget_and_polls_without_delay(self):
+        engine = load_engine()
+        engine.RUNS_DIR = self.home
+        dispatcher = engine.CodexDispatcher()
+        handles = []
+        for task_id in ("first", "second", "third"):
+            folder = self.home / task_id
+            folder.mkdir()
+            result = {"task_id": task_id, "status": "running"}
+            (folder / "result.json").write_text(json.dumps(result), encoding="utf-8")
+            handle = SimpleNamespace(task_id=task_id, done_event=Mock())
+            dispatcher._active[task_id] = handle
+            handles.append(handle)
+        with (
+            patch.object(engine, "time") as clock,
+            patch.object(dispatcher, "start_exec", side_effect=handles),
+        ):
+            clock.monotonic.side_effect = [10.0, 10.25, 11.0, 11.5]
+            results = dispatcher.run_parallel(
+                workdir=str(self.home), tasks=[{}, {}, {}], use_worktrees=False,
+                max_concurrency=1, wait_seconds=1.0,
+            )
+        self.assertEqual([result["task_id"] for result in results], ["first", "second", "third"])
+        self.assertEqual(handles[0].done_event.wait.call_args_list, [call(timeout=0.75), call(timeout=0.0)])
+        for handle in handles[1:]:
+            handle.done_event.wait.assert_called_once_with(timeout=0.0)
 
     def test_dead_loopback_proxy(self):
         engine = load_engine()

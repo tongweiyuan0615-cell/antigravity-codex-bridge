@@ -920,7 +920,7 @@ class CodexDispatcher:
         with self._lock:
             self._active.pop(handle.task_id, None)
 
-    def wait_for_task(self, task_id: str, wait_seconds: float = 180.0) -> dict[str, Any]:
+    def wait_for_task(self, task_id: str, wait_seconds: float = 120.0) -> dict[str, Any]:
         """Wait up to wait_seconds for a task (in-memory or external PID) and return state."""
         with self._lock:
             handle = self._active.get(task_id)
@@ -929,7 +929,7 @@ class CodexDispatcher:
             raise ValueError("Invalid task ID")
         res_file = RUNS_DIR / task_id / "result.json"
         if handle is not None:
-            handle.done_event.wait(timeout=max(0.1, wait_seconds))
+            handle.done_event.wait(timeout=max(0.0, wait_seconds))
             return json.loads(res_file.read_text(encoding="utf-8"))
 
         if not res_file.is_file():
@@ -948,9 +948,10 @@ class CodexDispatcher:
                 ]
                 _atomic_write_json(res_file, data)
                 return data
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 return data
-            time.sleep(0.5)
+            time.sleep(min(0.5, remaining))
 
     def cancel_task(self, task_id: str) -> dict[str, Any]:
         """Terminate a running Codex task cleanly via process group signal."""
@@ -1039,7 +1040,7 @@ class CodexDispatcher:
         default_sandbox: str = "workspace-write",
         default_model: str = "",
         reasoning_effort: str = "",
-        wait_seconds: float = 240.0,
+        wait_seconds: float = 120.0,
     ) -> list[dict[str, Any]]:
         """Dispatch multiple independent tasks concurrently, optionally isolated via Git worktrees."""
         if not tasks:
@@ -1081,16 +1082,16 @@ class CodexDispatcher:
                 reasoning_effort=spec.get("reasoning_effort") or reasoning_effort,
                 search=bool(spec.get("search", False)),
             )
-            elapsed = time.monotonic() - start_ts
-            remaining = max(1.0, wait_seconds - elapsed)
-            self.wait_for_task(handle.task_id, wait_seconds=remaining)
+            remaining = wait_seconds - (time.monotonic() - start_ts)
+            if remaining > 0:
+                self.wait_for_task(handle.task_id, wait_seconds=remaining)
             return handle.task_id
 
         concurrency = max(1, min(int(max_concurrency), len(tasks), 8))
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
             task_ids = list(pool.map(_launch_one, tasks))
 
-        return [self.wait_for_task(tid, wait_seconds=0.1) for tid in task_ids]
+        return [self.wait_for_task(tid, wait_seconds=0.0) for tid in task_ids]
 
 
 def format_task_report(result: dict[str, Any]) -> str:
