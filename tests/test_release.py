@@ -1,6 +1,8 @@
+from contextlib import redirect_stdout
 from datetime import datetime
 import http.client
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -156,6 +158,9 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(initialize["id"], 1)
         self.assertEqual(initialize["result"]["protocolVersion"], "2025-03-26")
         self.assertEqual(initialize["result"]["serverInfo"]["name"], "codex-executor")
+        manifest = json.loads((ROOT / "plugin/plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["version"], "1.2.0")
+        self.assertEqual(initialize["result"]["serverInfo"]["version"], manifest["version"])
         self.assertEqual(tools["id"], 2)
         self.assertEqual({tool["name"] for tool in tools["result"]["tools"]}, TOOLS)
         efforts = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
@@ -167,12 +172,33 @@ class ReleaseTests(unittest.TestCase):
                 self.assertNotIn("audit_only", tool["inputSchema"]["required"])
             if tool["name"] in {"codex_execute", "codex_resume", "codex_parallel"}:
                 self.assertEqual(properties["reasoning_effort"]["enum"], efforts)
+            if tool["name"] in {"codex_execute", "codex_parallel"}:
+                self.assertEqual(properties["design_intent"]["type"], "string")
+                self.assertNotIn("design_intent", tool["inputSchema"]["required"])
             if tool["name"] == "codex_parallel":
                 fields = properties["tasks"]["items"]["properties"]
                 self.assertEqual(fields["reasoning_effort"]["enum"], efforts)
+                self.assertEqual(fields["design_intent"]["type"], "string")
+                self.assertNotIn("design_intent", properties["tasks"]["items"]["required"])
             if tool["name"] == "codex_list_models":
                 self.assertEqual(properties, {})
                 self.assertFalse(tool["inputSchema"].get("required"))
+
+    def test_mcp_version_follows_manifest_and_handles_invalid_metadata(self):
+        script = self.home / "bin/codex_mcp_server.py"
+        script.parent.mkdir()
+        script.write_bytes((ROOT / "plugin/bin/codex_mcp_server.py").read_bytes())
+        request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}) + "\n"
+        with patch.dict(os.environ, {
+            "PYTHONPATH": str(ROOT / "plugin/bin"), "ANTIGRAVITY_CODEX_DATA_DIR": str(self.home),
+        }):
+            for content, expected in ((None, "1.2.0"), ('{"version":"9.8.7"}', "9.8.7"),
+                                      ("{", "1.2.0"), ('{"version":null}', "1.2.0")):
+                with self.subTest(content=content):
+                    if content is not None:
+                        (self.home / "plugin.json").write_text(content, encoding="utf-8")
+                    reply = json.loads(run(script, input=request).stdout)
+                    self.assertEqual(reply["result"]["serverInfo"]["version"], expected)
 
     def write_models_cache(self):
         cache = self.home / "models_cache.json"
@@ -456,11 +482,14 @@ class ReleaseTests(unittest.TestCase):
 
     def test_execution_prompt_modes(self):
         build = runpy.run_path(str(ROOT / "plugin/bin/codex_engine.py"))["build_execution_prompt"]
-        brief = dict(title="奖励设计", goal="核对得分", steps=["追踪奖励计算"], constraints=["保持接口兼容"])
+        brief = dict(title="奖励设计", goal="核对得分", design_intent="  只按新增进度计分  ",
+                     steps=["追踪奖励计算"], constraints=["保持接口兼容"])
         coding = build(**brief)
         self.assertTrue(coding.startswith("# Execution Spec: 奖励设计\n"))
         for guardrail in ("BLOCKING DESIGN RISK", "Fail fast", "NaN/Inf", "silent fallbacks",
-                          "Omit unrelated experiments"):
+                          "Omit unrelated experiments", "defensive bloat", "obsolete abstractions",
+                          "unused compatibility shims", "internal invariant violations", "broad try/except",
+                          "external I/O, network, and user input boundaries"):
             self.assertIn(guardrail, coding)
         self.assertEqual(build(**brief, sandbox="danger-full-access"), coding)
 
@@ -468,50 +497,154 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(build(**brief, audit_only=True, sandbox="danger-full-access"), audit)
         self.assertTrue(audit.startswith("# Design & Risk Audit Spec: 奖励设计\n"))
         for requirement in ("Do not modify any repository files", "or run any command that writes",
-                            "PASS or BLOCK", "minimum correction", "追踪奖励计算", "保持接口兼容"):
+                            "PASS or BLOCK", "minimum correction", "追踪奖励计算", "保持接口兼容",
+                            "Challenge optimistic assumptions", "coupling or boundary risks",
+                            "still report BLOCK", "decouples the code", "preserves the core design intent"):
             self.assertIn(requirement, audit)
         self.assertNotIn("Changes Made", audit)
+        for prompt in (coding, audit):
+            self.assertIn("## Goal\n核对得分\n\n## Core Design Intent\n只按新增进度计分\n\n", prompt)
+        self.assertNotIn("## Core Design Intent", build(goal="核对得分", design_intent="  "))
 
     def test_plain_prompt_passthrough_and_explicit_audit(self):
         build = runpy.run_path(str(ROOT / "plugin/bin/codex_engine.py"))["build_execution_prompt"]
         raw = "\n  复核结论\n\n  保留缩进  \n"
         self.assertEqual(build(prompt=raw), raw.strip())
         self.assertEqual(build(title="续单", prompt=raw, sandbox="danger-full-access"), raw.strip())
+        structured = build(prompt=raw, design_intent="保留原始证据")
+        self.assertIn("## Core Design Intent\n保留原始证据", structured)
+        self.assertIn(f"## Detailed Instructions\n{raw.strip()}", structured)
         for options in ({"sandbox": "read-only"}, {"sandbox": "danger-full-access", "audit_only": True}):
             with self.subTest(options=options):
                 audit = build(prompt=raw, **options)
                 self.assertTrue(audit.startswith("# Design & Risk Audit Spec:"))
                 self.assertIn(raw.strip(), audit)
 
-    def test_dispatch_persists_and_sends_audit_prompt(self):
-        engine = runpy.run_path(str(ROOT / "plugin/bin/codex_engine.py"))
-        dispatcher_type = engine["CodexDispatcher"]
+    def echo_codex(self, dispatcher_type):
+        """Keep the real dispatcher and replace only the external CLI with a stdin echo."""
         echo_prompt = (
             "import json, sys\n"
             "print(json.dumps({'type': 'item.completed', 'item': "
             "{'type': 'agent_message', 'text': sys.stdin.read()}}))"
         )
-        with patch.dict(dispatcher_type.start_exec.__globals__, {
+        return patch.dict(dispatcher_type.start_exec.__globals__, {
             "RUNS_DIR": self.home / "runs",
+            "WORKTREES_DIR": self.home / "worktrees",
             "resolve_codex_bin": lambda: PYTHON,
             "codex_command": lambda *args: [PYTHON, "-X", "utf8", "-c", echo_prompt],
-        }):
+        })
+
+    def assert_dispatched_intent(self, result, expected):
+        self.assertEqual(result["status"], "completed")
+        run_dir = Path(result["run_dir"])
+        spec = json.loads((run_dir / "spec.json").read_text(encoding="utf-8"))
+        self.assertEqual(spec["design_intent"], expected)
+        prompt = (run_dir / "prompt.md").read_text(encoding="utf-8")
+        self.assertEqual(result["final_message"], prompt.strip())
+        if expected:
+            self.assertEqual(prompt.count("## Core Design Intent"), 1)
+            self.assertIn(f"## Core Design Intent\n{expected.strip()}\n\n", prompt)
+        else:
+            self.assertNotIn("## Core Design Intent", prompt)
+        return spec
+
+    def test_dispatch_persists_and_sends_audit_prompt(self):
+        dispatcher_type = load_engine().CodexDispatcher
+        with self.echo_codex(dispatcher_type):
             dispatcher = dispatcher_type()
             for sandbox, options in (("read-only", {}), ("danger-full-access", {"audit_only": True})):
                 with self.subTest(sandbox=sandbox):
                     handle = dispatcher.start_exec(
-                        workdir=str(self.home), sandbox=sandbox, goal="核对方案", reasoning_effort="persistent", **options,
+                        workdir=str(self.home), sandbox=sandbox, goal="核对方案", design_intent="  复用校验器  ",
+                        reasoning_effort="persistent", **options,
                     )
                     result = dispatcher.wait_for_task(handle.task_id, wait_seconds=10)
-                    self.assertEqual(result["status"], "completed")
-                    prompt = (handle.run_dir / "prompt.md").read_text(encoding="utf-8")
+                    spec = self.assert_dispatched_intent(result, "  复用校验器  ")
+                    prompt = result["final_message"]
                     self.assertTrue(prompt.startswith("# Design & Risk Audit Spec:"))
                     self.assertIn("核对方案", prompt)
-                    self.assertEqual(result["final_message"], prompt.strip())
-                    spec = json.loads((handle.run_dir / "spec.json").read_text(encoding="utf-8"))
                     cmd = spec["command"]
                     self.assertEqual(cmd[cmd.index("-s") + 1], sandbox)
                     self.assertEqual(cmd[cmd.index("-c") + 1], 'model_reasoning_effort="persistent"')
+
+    def test_dispatch_preserves_explicit_intent_on_follow_up(self):
+        dispatcher_type = load_engine().CodexDispatcher
+        with self.echo_codex(dispatcher_type):
+            dispatcher = dispatcher_type()
+            handle = dispatcher.start_exec(
+                workdir=str(self.home), resume_thread_id="example",
+                prompt="移除重复校验", design_intent="只在入口校验一次",
+            )
+            result = dispatcher.wait_for_task(handle.task_id, wait_seconds=10)
+            self.assert_dispatched_intent(result, "只在入口校验一次")
+            self.assertIn("## Detailed Instructions\n移除重复校验", result["final_message"])
+
+    def test_cli_design_intent_through_dispatch(self):
+        cli = runpy.run_path(str(ROOT / "plugin/bin/codex-dispatch"))
+        parser = cli["build_parser"]()
+        spec = self.home / "spec.json"
+        single = {"goal": "简化登录", "design_intent": "统一重试入口"}
+        tasks = [{"goal": "检查网关"}, {"goal": "检查客户端", "design_intent": "移除重复请求"}]
+        batch = {"tasks": tasks, "design_intent": "只重试一次"}
+        with self.echo_codex(cli["CodexDispatcher"]):
+            for command, payload, flags, expected in (
+                ("exec", single, [], "统一重试入口"),
+                ("exec", single, ["--intent", "复用网关"], "复用网关"),
+                ("parallel", tasks, [], ""),
+                ("parallel", tasks, ["--intent", "数组批次"], "数组批次"),
+                ("parallel", batch, [], "只重试一次"),
+                ("parallel", batch, ["--intent", "覆盖批次"], "覆盖批次"),
+            ):
+                with self.subTest(command=command, expected=expected):
+                    spec.write_text(json.dumps(payload), encoding="utf-8")
+                    if command == "parallel":
+                        flags = ["--no-worktrees", *flags]
+                    args = parser.parse_args([
+                        command, "-C", str(self.home), "--spec", str(spec), "--json", *flags,
+                    ])
+                    with redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(cli[f"cmd_{command}"](args), 0)
+                    result = json.loads(output.getvalue())
+                    if command == "exec":
+                        self.assert_dispatched_intent(result, expected)
+                    else:
+                        inherited, overridden = result
+                        self.assert_dispatched_intent(inherited, expected)
+                        self.assert_dispatched_intent(overridden, "移除重复请求")
+
+    def test_mcp_design_intent_through_dispatch(self):
+        mcp = runpy.run_path(str(ROOT / "plugin/bin/codex_mcp_server.py"))
+        with self.echo_codex(mcp["CodexDispatcher"]):
+            server = mcp["CodexMCPServer"]()
+            self.addCleanup(server._pool.shutdown)
+            report, failed = server._execute_tool(1, "codex_execute", {
+                "workdir": str(self.home), "goal": "简化登录", "design_intent": "统一重试入口",
+            })
+            self.assertFalse(failed)
+            self.assertIn("## Core Design Intent\n统一重试入口", report)
+            report, failed = server._execute_tool(2, "codex_parallel", {
+                "workdir": str(self.home), "design_intent": "批次意图", "use_worktrees": False,
+                "tasks": [
+                    {"title": "网关", "goal": "检查重试", "design_intent": ""},
+                    {"title": "客户端", "goal": "检查请求", "design_intent": "子任务意图"},
+                ],
+            })
+            self.assertFalse(failed)
+            self.assertEqual(report.count("## Core Design Intent\n批次意图"), 1)
+            self.assertEqual(report.count("## Core Design Intent\n子任务意图"), 1)
+
+    def test_explicit_worktree_isolation_never_falls_back(self):
+        engine = load_engine()
+        with self.echo_codex(engine.CodexDispatcher), patch.dict(os.environ, {
+            "GIT_CEILING_DIRECTORIES": str(self.home.parent),
+        }):
+            dispatcher = engine.CodexDispatcher()
+            with self.assertRaisesRegex(RuntimeError, "Cannot create isolated git worktree"):
+                dispatcher.run_parallel(
+                    workdir=str(self.home), use_worktrees=False,
+                    tasks=[{"goal": "候选方案", "isolate_worktree": True}],
+                )
+            self.assertFalse(list(engine.RUNS_DIR.glob("*/prompt.md")))
 
     def test_dispatch_records_unicode_and_cancels_active_process(self):
         engine = load_engine()

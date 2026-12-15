@@ -274,6 +274,7 @@ def build_execution_prompt(
     *,
     title: str = "",
     goal: str = "",
+    design_intent: str = "",
     prompt: str = "",
     context: str = "",
     steps: list[str] | None = None,
@@ -285,7 +286,9 @@ def build_execution_prompt(
 ) -> str:
     """Compose a structured engineering brief for Codex from Planner inputs."""
     audit = audit_only or sandbox == "read-only"
-    if not audit and prompt and not any([goal, context, steps, target_files, acceptance_criteria, constraints]):
+    if not audit and prompt and not any([
+        goal, design_intent, context, steps, target_files, acceptance_criteria, constraints,
+    ]):
         return prompt.strip()
 
     if audit:
@@ -293,9 +296,9 @@ def build_execution_prompt(
             f"# Design & Risk Audit Spec: {title.strip() or 'Design Review'}",
             "Perform a read-only design audit against the actual repository code. Do not modify any "
             "repository files or run any command that writes data. Treat the steps and checks below "
-            "as proposals to review. Trace the affected code paths and report only flaws that would "
-            "invalidate the design or its conclusions, such as architectural coupling that prevents "
-            "the proposed change, invalid mathematical or physical assumptions, data leakage, "
+            "as proposals to review. Challenge optimistic assumptions against the affected code "
+            "paths and report only flaws that invalidate the design or its conclusions, such as "
+            "blocking architectural coupling, invalid math or physics, data leakage, "
             "reward gaming, or tests that would pass even if the implementation were wrong. "
             "Skip style critiques and unrelated experiments.",
         ]
@@ -310,11 +313,17 @@ def build_execution_prompt(
             "Otherwise resolve minor details independently, implement the spec, and verify it.\n"
             "Fail fast in experiment and training code. Raise an error for missing required "
             "configuration, dimension or unit mismatches, and non-finite values (NaN/Inf). "
-            "Never hide them with silent fallbacks or defaults.",
+            "Never hide them with silent fallbacks or defaults.\n"
+            "Avoid defensive bloat. Use the simplest structure that fulfills the design intent. "
+            "Do not layer patches over obsolete abstractions, keep unused compatibility shims, "
+            "or hide internal invariant violations with broad try/except blocks. Validate inputs "
+            "and handle errors explicitly at external I/O, network, and user input boundaries.",
         ]
 
     if goal.strip():
         sections.append(f"## Goal\n{goal.strip()}")
+    if design_intent.strip():
+        sections.append(f"## Core Design Intent\n{design_intent.strip()}")
     if prompt.strip():
         sections.append(f"## Detailed Instructions\n{prompt.strip()}")
     if context.strip():
@@ -341,7 +350,10 @@ def build_execution_prompt(
     if audit:
         sections.append(
             "## Audit Verdict\nGive a concise PASS or BLOCK verdict. For each blocking flaw, "
-            "cite the file and code path, explain how it fails, and give the minimum correction."
+            "cite the file and code path, explain how it fails, and give the minimum correction. "
+            "If the math, physics, and data are sound but coupling or boundary risks prevent safe "
+            "implementation, still report BLOCK. Prefer a small change that decouples the code "
+            "or secures the boundary and preserves the core design intent over a legacy workaround."
         )
     else:
         sections.append(
@@ -586,6 +598,7 @@ class CodexDispatcher:
         workdir: str,
         title: str = "",
         goal: str = "",
+        design_intent: str = "",
         prompt: str = "",
         context: str = "",
         steps: list[str] | None = None,
@@ -631,14 +644,16 @@ class CodexDispatcher:
             rendered_prompt = prompt.strip() or goal.strip()
             if not rendered_prompt:
                 raise ValueError("Follow-up instructions are required when resuming a Codex session.")
-            if audit_only:
+            if audit_only or design_intent:
                 rendered_prompt = build_execution_prompt(
-                    title=title, prompt=rendered_prompt, sandbox=sandbox, audit_only=True,
+                    title=title, design_intent=design_intent, prompt=rendered_prompt,
+                    sandbox=sandbox, audit_only=audit_only,
                 )
         else:
             rendered_prompt = build_execution_prompt(
                 title=title,
                 goal=goal,
+                design_intent=design_intent,
                 prompt=prompt,
                 context=context,
                 steps=steps,
@@ -698,6 +713,7 @@ class CodexDispatcher:
             "task_id": task_id,
             "mode": "resume" if resume_thread_id else "exec",
             "title": title,
+            "design_intent": design_intent,
             "workdir": abs_workdir,
             "effective_workdir": effective_workdir,
             "sandbox": sandbox,
@@ -1017,6 +1033,7 @@ class CodexDispatcher:
         *,
         workdir: str,
         tasks: list[dict[str, Any]],
+        design_intent: str = "",
         use_worktrees: bool = True,
         max_concurrency: int = 3,
         default_sandbox: str = "workspace-write",
@@ -1050,6 +1067,7 @@ class CodexDispatcher:
                 workdir=t_workdir,
                 title=spec.get("title", ""),
                 goal=spec.get("goal", ""),
+                design_intent=spec.get("design_intent") or design_intent,
                 prompt=spec.get("prompt", ""),
                 context=spec.get("context", ""),
                 steps=spec.get("steps"),

@@ -100,6 +100,7 @@ def cmd_exec(args: argparse.Namespace) -> int:
         workdir=workdir,
         title=title,
         goal=goal,
+        design_intent=args.design_intent or spec.get("design_intent", ""),
         prompt=prompt_text,
         context=context,
         steps=list(steps) if isinstance(steps, list) else None,
@@ -180,6 +181,9 @@ def cmd_parallel(args: argparse.Namespace) -> int:
     results = dispatcher.run_parallel(
         workdir=workdir,
         tasks=tasks,
+        design_intent=args.design_intent or (
+            payload.get("design_intent", "") if isinstance(payload, dict) else ""
+        ),
         use_worktrees=use_wt,
         max_concurrency=concurrency,
         default_sandbox=sandbox,
@@ -283,6 +287,12 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("-m", "--model", default="", help="Optional Codex model override.")
     pp.add_argument("--wait", type=float, default=600.0, help="Max seconds to wait for batch.")
     pp.add_argument("--json", action="store_true", help="Print raw JSON results.")
+
+    for command in (pe, pp):
+        command.add_argument(
+            "--intent", dest="design_intent", default="",
+            help="Why this design works and what simplification to preserve.",
+        )
 
     for command in (pe, pr, pp):
         command.add_argument(

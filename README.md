@@ -1,4 +1,4 @@
-# Antigravity + Codex 协作桥 v1.1.0
+# Antigravity + Codex 协作桥 v1.2.0
 
 Antigravity 拆需求、写任务单、验收改动。Codex CLI 负责改代码和跑测试。实时监工看板把交接过程放在一个窗口里，随时能看到派了什么活、正在做什么、最后交了什么。
 
@@ -30,7 +30,13 @@ Windows 若没有 `py`，可用已加入 PATH 的 `python`。安装器按当前 
 
 ## 派第一单
 
-打开要改的项目，在 Antigravity 说「请先列出修复方案和验收标准，等我确认后交给 Codex 实现」。Antigravity 可以通过 `codex_execute` 派单、用 `codex_task_status` 查看进度、用 `codex_resume` 把验收反馈送回原会话，或用 `codex_parallel` 分发独立子任务。并行任务使用 Git worktree 时，请在验收后根据需要合并分支。
+打开要改的项目，在 Antigravity 说「请先列出修复方案和验收标准，等我确认后交给 Codex 实现」。Antigravity 可以通过 `codex_execute` 派单、用 `codex_task_status` 查看进度、用 `codex_resume` 把验收反馈送回原会话，或用 `codex_parallel` 分发并行任务。
+
+Gemini 用 `design_intent` 说明为什么能化简、哪些性质必须保留。Codex 对照代码核验假设，遇到阻断问题给出证据。若核心思路成立，优先给出解耦或补齐边界校验的最小改法。交付前，Gemini 检查多余分支、无用兼容层和吞错逻辑，打回原会话精简并复测。
+
+`codex_execute` 和 `codex_parallel` 都接受可选的 `design_intent`。命令行用 `exec --intent` 或 `parallel --intent`，可覆盖 JSON 文件里的顶层意图。并行子任务可单独指定意图，未指定时继承批次设置。
+
+独立模块验收后全部合入。若同一需求要对比创新化简和稳健基线，先确认工作区干净，两路从同一 `HEAD` 提交出发，每个子任务显式传 `isolate_worktree=true`。隔离失败就停止，按同一标准验收后只合入胜者，立即清理淘汰分支及其工作树。
 
 终端也可以用 `codex-dispatch doctor` 和 `codex-dispatch status`。如果终端找不到命令，直接调用安装器打印的启动器绝对路径，或把用户目录下的 `.local/bin` 加入 PATH。Windows 的启动器叫 `codex-dispatch.cmd`。
 
@@ -47,7 +53,8 @@ codex-dispatch exec --goal "把保存按钮的文案改得更清楚" --reasoning
 复杂方案可先做只读预审，让 Codex 对照代码给出 `PASS` 或 `BLOCK`，并说明阻断问题的证据和最小修正。用 `codex_execute` 时传 `sandbox="read-only"`，命令行用 `-s read-only`，两者都会自动启用预审提示词。也可用 `audit_only=true` 或 `--audit` 显式启用提示词，这两个选项本身不会改变沙箱权限。
 
 ~~~sh
-codex-dispatch exec -s read-only --audit --goal "评估将登录重试移到网关后是否会重复提交请求"
+codex-dispatch exec -s read-only --audit --goal "检查登录请求是否会重复提交" \
+  --intent "由网关统一重试幂等请求，消除客户端和网关的重试叠加"
 ~~~
 
 ## 打开实时监工

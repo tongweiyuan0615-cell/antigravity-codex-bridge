@@ -27,6 +27,21 @@ from codex_engine import (  # noqa: E402
 
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 
+
+def plugin_version() -> str:
+    try:
+        manifest = json.loads((SCRIPT_DIR.parent / "plugin.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        manifest = None
+    version = manifest.get("version") if isinstance(manifest, dict) else None
+    return version.strip() if isinstance(version, str) and version.strip() else "1.2.0"
+
+
+DESIGN_INTENT_SCHEMA = {
+    "type": "string",
+    "description": "Why the design works and what simplification to preserve. A task can override the batch intent.",
+}
+
 REASONING_EFFORT_SCHEMA = {
     "type": "string",
     "enum": list(REASONING_EFFORTS),
@@ -57,6 +72,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Clear engineering objective describing what Codex must achieve.",
                 },
+                "design_intent": DESIGN_INTENT_SCHEMA,
                 "context": {
                     "type": "string",
                     "description": "Relevant codebase findings, architecture notes, and interfaces gathered by Planner.",
@@ -169,9 +185,8 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "name": "codex_parallel",
         "description": (
-            "Execute multiple independent subtasks concurrently across parallel Codex workers. "
-            "Inside a Git repository with commits, automatically isolates each worker in its own "
-            "Git worktree (branch codex/<task_id>) unless use_worktrees=false."
+            "Run subtasks concurrently. By default, workers use Git worktrees when HEAD exists. "
+            "For competing designs, start from a clean HEAD and set isolate_worktree=true on each task."
         ),
         "inputSchema": {
             "type": "object",
@@ -180,6 +195,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Base repository or project directory.",
                 },
+                "design_intent": DESIGN_INTENT_SCHEMA,
                 "tasks": {
                     "type": "array",
                     "description": "List of independent subtask specs to run in parallel.",
@@ -188,6 +204,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                         "properties": {
                             "title": {"type": "string"},
                             "goal": {"type": "string"},
+                            "design_intent": DESIGN_INTENT_SCHEMA,
                             "context": {"type": "string"},
                             "steps": {"type": "array", "items": {"type": "string"}},
                             "target_files": {"type": "array", "items": {"type": "string"}},
@@ -339,6 +356,7 @@ class CodexMCPServer:
                 workdir=str(args["workdir"]),
                 title=str(args.get("title", "")),
                 goal=str(args.get("goal", "")),
+                design_intent=args.get("design_intent", ""),
                 prompt=str(args.get("prompt", "")),
                 context=str(args.get("context", "")),
                 steps=args.get("steps"),
@@ -399,6 +417,7 @@ class CodexMCPServer:
             results = self.dispatcher.run_parallel(
                 workdir=str(args["workdir"]),
                 tasks=list(args.get("tasks") or []),
+                design_intent=args.get("design_intent", ""),
                 use_worktrees=bool(args.get("use_worktrees", True)),
                 max_concurrency=int(args.get("max_concurrency", 3)),
                 default_sandbox=str(args.get("sandbox") or "workspace-write"),
@@ -525,7 +544,7 @@ class CodexMCPServer:
                         "capabilities": {"tools": {"listChanged": False}},
                         "serverInfo": {
                             "name": "codex-executor",
-                            "version": "1.0.0",
+                            "version": plugin_version(),
                         },
                     },
                 )
